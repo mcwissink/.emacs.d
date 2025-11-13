@@ -202,7 +202,9 @@ as input."
   (projectile-mode))
 
 (use-package magit
-  :ensure t)
+  :ensure t
+  :config
+  (define-key magit-mode-map (kbd "SPC") nil))
 
 (use-package visual-regexp
   :ensure t)

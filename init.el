@@ -115,6 +115,7 @@ as input."
   (evil-define-key 'normal 'global (kbd "<leader>2") 'split-window-below)
   (evil-define-key 'normal 'global (kbd "<leader>3") 'split-window-right)
   (evil-define-key 'normal 'global (kbd "E") 'consult-flymake)
+  (evil-define-key 'visual 'global (kbd "e") 'region-edit-export)
   (evil-set-undo-system 'undo-tree)
   (evil-mode 1))
 
@@ -209,10 +210,10 @@ as input."
 (use-package visual-regexp
   :ensure t)
 
-(use-package doom-themes
+(use-package doric-themes
   :ensure t
   :config
-  (load-theme 'leuven-dark))
+  (load-theme 'doric-oak))
 
 (use-package typescript-ts-mode
   :ensure t
@@ -226,8 +227,21 @@ as input."
   (typescript-ts-mode . prettier-js-mode))
 
 (use-package eglot
+  :ensure t
+  :config
+  (setenv "PYLSP_MYPY_ALLOW_DANGEROUS_CODE_EXECUTION" "1")
+  :custom
+  (fset #'jsonrpc--log-event #'ignore)
   :hook
   (prog-mode . eglot-ensure))
+
+(use-package consult-gh
+  :ensure t
+  :custom
+  (consult-gh-prioritize-local-folder t))
+
+(use-package region-edit
+  :load-path "~/.emacs.d/lisp")
 
 (provide 'init)
 ;;; init.el ends here

@@ -116,6 +116,7 @@ as input."
   (evil-define-key 'normal 'global (kbd "<leader>3") 'split-window-right)
   (evil-define-key 'normal 'global (kbd "E") 'consult-flymake)
   (evil-define-key 'visual 'global (kbd "e") 'region-edit-export)
+  (evil-define-key 'normal 'vterm-mode-map (kbd "<escape>") 'vterm-send-escape)
   (evil-set-undo-system 'undo-tree)
   (evil-mode 1))
 

@@ -24,6 +24,8 @@
   ;; https://www.gnu.org/software/emacs/manual/html_node/eintr/Indent-Tabs-Mode.html
   (setq-default indent-tabs-mode nil)
   (setq-default tab-width 4)
+  (setq-default left-margin-width 2
+                right-margin-width 2)
   (defalias 'yes-or-no-p 'y-or-n-p)
   :config
   (global-hl-line-mode)
@@ -50,7 +52,6 @@ as input."
   (package-archives
    '(("gnu" . "https://elpa.gnu.org/packages/")
      ("melpa" . "https://melpa.org/packages/")))
-  (treesit-extra-load-path '("~/.emacs.d/languages"))
   (read-process-output-max (* 1024 1024))
   (gc-cons-threshold 100000000)
   (dired-kill-when-opening-new-dired-buffer t)
@@ -59,6 +60,12 @@ as input."
   (make-backup-files nil)
   (auto-save-default nil)
   (create-lockfiles nil))
+
+(use-package treesit
+  :config
+  (add-to-list 'major-mode-remap-alist '(python-mode . python-ts-mode))
+  :custom
+  (treesit-extra-load-path '("~/.emacs.d/languages")))
 
 (use-package vterm
   :ensure t
@@ -97,13 +104,13 @@ as input."
   :config
   (evil-set-leader 'normal (kbd "<SPC>"))
   ;; custom evil bindings
-  (evil-define-key '(normal insert emacs) 'global (kbd "C-<tab>") 'multi-vterm-next)
+  (evil-define-key '(normal insert emacs) 'global (kbd "C-<tab>") 'consult-ghostel)
   (evil-define-key 'normal 'global (kbd "/") 'consult-line)
   (evil-define-key 'normal 'global (kbd "<leader>f") 'project-find-file)
   (evil-define-key 'normal 'global (kbd "<leader>a") 'eglot-code-actions)
   (evil-define-key 'normal 'global (kbd "<leader>d") 'find-file)
   (evil-define-key 'normal 'global (kbd "<leader>k") 'kill-buffer)
-  (evil-define-key 'normal 'global (kbd "<leader>t") 'multi-vterm)
+  (evil-define-key 'normal 'global (kbd "<leader>t") 'consult-ghostel)
   (evil-define-key 'normal 'global (kbd "<leader>b") 'consult-buffer)
   (evil-define-key 'normal 'global (kbd "<leader>g") 'consult-ripgrep)
   (evil-define-key 'normal 'global (kbd "<leader>o") 'other-window)
@@ -122,8 +129,9 @@ as input."
 
 (use-package evil-collection
   :ensure t
+  :after evil
   :config
-  (setq evil-collection-key-blacklist '("<SPC>"))
+  (setq evil-collection-key-blacklist '("<SPC>" "]e" "[e" "]E" "[E"))
   (evil-collection-init))
 
 (use-package orderless
@@ -214,10 +222,9 @@ as input."
 (use-package doric-themes
   :ensure t
   :config
-  (load-theme 'doric-oak))
+  (load-theme 'doric-earth))
 
 (use-package typescript-ts-mode
-  :ensure t
   :custom
   (typescript-ts-mode-indent-offset 2))
 
@@ -234,15 +241,32 @@ as input."
   :custom
   (fset #'jsonrpc--log-event #'ignore)
   :hook
-  (prog-mode . eglot-ensure))
+  (prog-mode . eglot-ensure)
+  ;; (prog-mode . (lambda ()
+  ;;                (add-hook 'before-save-hook #'eglot-format-buffer nil t)))
+  )
 
 (use-package consult-gh
   :ensure t
   :custom
   (consult-gh-prioritize-local-folder t))
 
+(use-package ghostel
+  :ensure t)
+
+(use-package consult-ghostel
+  :ensure t)
+
 (use-package region-edit
   :load-path "~/.emacs.d/lisp")
+
+(use-package tramp
+  :ensure t
+  :defer t
+  :config
+  (add-to-list 'tramp-remote-path 'tramp-own-remote-path)
+  (setq enable-remote-dir-locals t))
+
 
 (provide 'init)
 ;;; init.el ends here

@@ -254,8 +254,16 @@ as input."
 (use-package ghostel
   :ensure t)
 
+(use-package evil-ghostel
+  :ensure t
+  :after ghostel
+  :hook (ghostel-mode . evil-ghostel-mode)
+  :custom
+  (evil-ghostel-escape 'auto))
+
 (use-package consult-ghostel
-  :ensure t)
+  :ensure t
+  :after ghostel)
 
 (use-package region-edit
   :load-path "~/.emacs.d/lisp")

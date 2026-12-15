@@ -67,21 +67,6 @@ as input."
   :custom
   (treesit-extra-load-path '("~/.emacs.d/languages")))
 
-(use-package vterm
-  :ensure t
-  :hook (vterm-mode . (lambda () (setq-local global-hl-line-mode nil)))
-  :config
-  (push (list "print-to-temp-buffer"
-              (lambda (object)
-                (with-current-buffer (generate-new-buffer "*temp*")
-                  (insert-file-contents object)
-                  (switch-to-buffer-other-window (current-buffer)))))
-        vterm-eval-cmds))
-
-(use-package multi-vterm
-  :ensure t
-  :after vterm)
-
 (use-package editorconfig
   :ensure t
   :config
@@ -123,7 +108,6 @@ as input."
   (evil-define-key 'normal 'global (kbd "<leader>3") 'split-window-right)
   (evil-define-key 'normal 'global (kbd "E") 'consult-flymake)
   (evil-define-key 'visual 'global (kbd "e") 'region-edit-export)
-  (evil-define-key 'normal 'vterm-mode-map (kbd "<escape>") 'vterm-send-escape)
   (evil-set-undo-system 'undo-tree)
   (evil-mode 1))
 
@@ -236,15 +220,12 @@ as input."
 
 (use-package eglot
   :ensure t
-  :config
-  (setenv "PYLSP_MYPY_ALLOW_DANGEROUS_CODE_EXECUTION" "1")
   :custom
   (fset #'jsonrpc--log-event #'ignore)
   :hook
   (prog-mode . eglot-ensure)
-  ;; (prog-mode . (lambda ()
-  ;;                (add-hook 'before-save-hook #'eglot-format-buffer nil t)))
-  )
+  (prog-mode . (lambda ()
+                 (add-hook 'before-save-hook #'eglot-format-buffer nil t))))
 
 (use-package consult-gh
   :ensure t
@@ -252,7 +233,14 @@ as input."
   (consult-gh-prioritize-local-folder t))
 
 (use-package ghostel
-  :ensure t)
+  :ensure t
+  :config
+  (add-to-list 'ghostel-eval-cmds
+               (list "print-to-temp-buffer"
+                     (lambda (file)
+                       (with-current-buffer (generate-new-buffer "*temp*")
+                         (insert-file-contents file)
+                         (switch-to-buffer-other-window (current-buffer)))))))
 
 (use-package evil-ghostel
   :ensure t

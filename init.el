@@ -29,14 +29,6 @@
   (defalias 'yes-or-no-p 'y-or-n-p)
   :config
   (global-hl-line-mode)
-  (defun copy-filename-to-clipboard ()
-    "Copy the current buffer file name to the clipboard."
-    (interactive)
-    (let ((filename (if (equal major-mode 'dired-mode) default-directory (buffer-file-name))))
-      (when filename
-        (kill-new filename)
-        (message "Copied buffer file name '%s' to the clipboard." filename))))
-
   ;; https://www.emacswiki.org/emacs/ExecuteExternalCommand
   (defun shell-command-on-buffer ()
     "Asks for a command and executes it in inferior shell with current buffer
@@ -108,6 +100,7 @@ as input."
   (evil-define-key 'normal 'global (kbd "<leader>3") 'split-window-right)
   (evil-define-key 'normal 'global (kbd "E") 'consult-flymake)
   (evil-define-key 'visual 'global (kbd "e") 'region-edit-export)
+  (evil-define-key 'normal 'global (kbd "<leader>y") 'yank-buffer-path)
   (evil-set-undo-system 'undo-tree)
   (evil-mode 1))
 
@@ -255,6 +248,11 @@ as input."
 
 (use-package region-edit
   :load-path "~/.emacs.d/lisp")
+
+(use-package yank-buffer-path
+  :load-path "~/.emacs.d/lisp"
+  :after consult
+  :commands yank-buffer-path)
 
 (use-package tramp
   :ensure t

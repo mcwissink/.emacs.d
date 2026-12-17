@@ -1,16 +1,11 @@
+;;; init.el -*- lexical-binding: t; -*-
+
 (use-package emacs
   :demand t
   :init
-  ;; bootstrap init files
-  (defun ensure-file (path path-callback)
-    (unless (file-exists-p path)
-      (with-temp-buffer (write-file path)))
-    (funcall path-callback path))
-  (ensure-file "~/.emacs.d/device.el" 'load)
-  (ensure-file "~/.emacs.d/custom.el"
-               (lambda (path)
-                 (setq custom-file path)
-                 (load custom-file)))
+  (setq custom-file (locate-user-emacs-file "custom.el"))
+  (load custom-file 'noerror 'nomessage)
+  (load (locate-user-emacs-file "device.el") 'noerror 'nomessage)
 
   (global-auto-revert-mode 1)
   (global-display-line-numbers-mode 1)
@@ -259,6 +254,7 @@ as input."
   :defer t
   :config
   (add-to-list 'tramp-remote-path 'tramp-own-remote-path)
+  (setenv "DOCKER_CLI_HINTS" "false")
   (setq enable-remote-dir-locals t))
 
 

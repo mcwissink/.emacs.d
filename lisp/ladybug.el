@@ -21,6 +21,9 @@
 ;; Start with M-x ladybug.  To use it for links everywhere in Emacs:
 ;;     (setq browse-url-browser-function #'ladybug-browse-url)
 ;;
+;; `ladybug-bookmark' adds the page to ladybug-bookmarks.el in the profile
+;; directory, which is plain text; `ladybug-edit-bookmarks' opens it.
+;;
 ;; The transport is the WebDriver protocol, spoken to `ladybird-driver' on a
 ;; random loopback port.  Images and downloads are fetched with curl.
 
@@ -32,11 +35,9 @@
 (require 'url-parse)
 (require 'url-util)
 (require 'browse-url)
-(require 'sqlite)
 
 (declare-function evil-define-key* "evil-core")
 (declare-function evil-set-initial-state "evil-core")
-(declare-function evil-local-set-key "evil-core")
 (declare-function bookmark-prop-get "bookmark")
 (declare-function bookmark-make-record-default "bookmark")
 
@@ -120,7 +121,6 @@ fields always keep the default font, so that they line up."
 (defvar ladybug--busy nil "Non-nil while a job is in flight.")
 (defvar ladybug--script nil "ladybug.js as a JSON string literal.")
 (defvar ladybug--shutdown-timer nil)
-(defvar-local ladybug--visual nil "In a tab's buffer, its visual view if there is one.")
 (defvar ladybug--unrestored nil "Saved logins the running engine has not been given yet.")
 (defvar ladybug--restoring nil "Non-nil while the keeper tab is busy restoring a login.")
 (defvar-local ladybug--tab nil "Engine tab handle of this buffer.")
@@ -205,7 +205,6 @@ That happens however Emacs ends, so no engine is ever left behind.")
           (profile (expand-file-name ladybug-profile-directory))
           (default-directory temporary-file-directory))
       (with-file-modes #o700 (make-directory profile t))
-      (ladybug--visual-sweep)
       (setq ladybug--process
             (make-process
              :name "ladybug-engine" :noquery t :connection-type 'pipe
@@ -550,11 +549,7 @@ should have seen but did not has been deleted: that is how logouts work."
   "Write what was captured.  Merge, as another Emacs may have saved too."
   (when ladybug--save-timer (cancel-timer ladybug--save-timer) (setq ladybug--save-timer nil))
   (when ladybug--captures
-    (let* ((vault (seq-reduce
-                   (lambda (vault capture)
-                     (if-let* ((delta (plist-get capture :delta))) (ladybug--vault-apply vault delta)
-                       (ladybug--vault-merge vault capture)))
-                   (reverse ladybug--captures) (ladybug--vault-read)))
+    (let* ((vault (seq-reduce #'ladybug--vault-merge (reverse ladybug--captures) (ladybug--vault-read)))
            (file (ladybug--vault-file))
            (coding-system-for-write 'binary)
            (write-region-inhibit-fsync nil) temp)
@@ -564,9 +559,8 @@ should have seen but did not has been deleted: that is how logouts work."
         (rename-file temp file t))
       (setq ladybug--captures nil))))
 
-(defun ladybug--capture (&optional callback)
-  "Remember the cookies and storage visible to this buffer's page.
-Then call CALLBACK with those cookies, including short-lived ones."
+(defun ladybug--capture ()
+  "Remember the cookies and storage visible to this buffer's page."
   (when-let* ((origin (ladybug--origin ladybug--url)))
     (let ((path (let ((p (url-filename (url-generic-parse-url (ladybug--no-fragment ladybug--url)))))
                   (if (string-empty-p p) "/" (car (split-string p "?")))))
@@ -586,8 +580,7 @@ Then call CALLBACK with those cookies, including short-lived ones."
                                          :items (plist-get value :items))
                                    ladybug--captures)
                              (unless ladybug--save-timer
-                               (setq ladybug--save-timer (run-at-time 3 nil #'ladybug--vault-save))))
-                           (when callback (funcall callback cookies))))))))))
+                               (setq ladybug--save-timer (run-at-time 3 nil #'ladybug--vault-save))))))))))))
 
 (defun ladybug--prepare-restore ()
   "Queue the saved logins; return the file for --resource-map, or nil."
@@ -619,7 +612,7 @@ Then call CALLBACK with those cookies, including short-lived ones."
 
 (defun ladybug--restore (entry callback)
   "Give the engine the saved login ENTRY, then call CALLBACK."
-  (pcase-let ((`(,origin ,cookies ,items ,gone ,gone-items) entry)
+  (pcase-let ((`(,origin ,cookies ,items) entry)
               (tab ladybug--keeper) (deadline (+ (float-time) 8)))
     (setq ladybug--unrestored (delq entry ladybug--unrestored)
           ladybug--restoring t)
@@ -630,18 +623,13 @@ Then call CALLBACK with those cookies, including short-lived ones."
             tab "POST" "/execute/sync"
             (ladybug--json
              (list :script "if (location.origin !== arguments[0]) return false;
-try { for (const k of arguments[2]) localStorage.removeItem(k) } catch {}
 for (const [k, v] of arguments[1]) try { localStorage.setItem(k, v) } catch {}
 return true"
-                   :args (vector origin (vconcat (mapcar #'vconcat items)) (vconcat gone-items))))
+                   :args (vector origin (vconcat (mapcar #'vconcat items)))))
             (lambda (value _)
-              (cond ((eq value t) (drop gone))
+              (cond ((eq value t) (next cookies))
                     ((< (float-time) deadline) (run-at-time 0.01 nil #'probe))
                     (t (done))))))
-         (drop (names)
-           (if (null names) (next cookies)
-             (ladybug--enqueue tab "DELETE" (concat "/cookie/" (url-hexify-string (car names))) nil
-                               (lambda (&rest _) (drop (cdr names))))))
          (next (rest)
            (if (null rest) (done)
              (let ((c (car rest)))
@@ -695,20 +683,168 @@ return true"
       (concat "https://" input))
      (t (format ladybug-search-url (url-hexify-string input))))))
 
+;; Bookmarks are one (CATEGORY TITLE URL) per line in a file meant to be
+;; edited by hand, so it is only ever read, never evaluated, and adding to it
+;; leaves the rest as it was.
+
+(defconst ladybug--bookmarks-header
+  ";;; Ladybug bookmarks -*- mode: lisp-data -*-
+;; One (\"Category\" \"Title\" \"URL\") per line.  Categories are listed in the
+;; order in which they first appear.
+
+")
+
+(defconst ladybug--title-width 60 "Longest title that is saved or listed, in columns.")
+
+(defun ladybug--bookmarks-file ()
+  (expand-file-name "ladybug-bookmarks.el" ladybug-profile-directory))
+
+(defun ladybug--bookmarks-scan ()
+  "Read the bookmarks in this buffer as a list of (CATEGORY TITLE URL END).
+END is the position after the entry.  Signal a `user-error' at a mistake."
+  (goto-char (point-min))
+  (let (entries start)
+    (with-syntax-table emacs-lisp-mode-syntax-table
+      (while (progn (forward-comment (buffer-size)) (not (eobp)))
+        (setq start (point))
+        (let ((entry (ignore-errors (read (current-buffer)))))
+          (unless (and (proper-list-p entry) (length= entry 3) (seq-every-p #'stringp entry))
+            (user-error "%s, line %d: expected (\"Category\" \"Title\" \"URL\")"
+                        (file-name-nondirectory (ladybug--bookmarks-file))
+                        (line-number-at-pos start)))
+          (push (append entry (list (point))) entries))))
+    (nreverse entries)))
+
+(defun ladybug--bookmarks ()
+  "The saved bookmarks, as (CATEGORY TITLE URL END)."
+  (let ((file (ladybug--bookmarks-file)))
+    (when (file-exists-p file)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (ladybug--bookmarks-scan)))))
+
+(defun ladybug--short-title (title url)
+  "TITLE on one line and not too long, or the host of URL if it is blank."
+  (let ((title (string-trim (replace-regexp-in-string
+                             "[ \t\n\r]+" " " (ladybug--sanitize (or title ""))))))
+    (truncate-string-to-width (if (string-empty-p title) (ladybug--host url) title)
+                              ladybug--title-width nil nil "…")))
+
+(defun ladybug--bookmarks-add (category title url)
+  "Save a bookmark after the others of its CATEGORY."
+  (let* ((file (ladybug--bookmarks-file))
+         (buffer (find-buffer-visiting file))
+         (print-escape-newlines t) print-length print-level
+         (line (concat "(" (string-pad (prin1-to-string category) 14) " "
+                       (string-pad (prin1-to-string title) 44) " "
+                       (prin1-to-string url) ")")))
+    (when (and buffer (buffer-modified-p buffer))
+      (user-error "Save %s first" (buffer-name buffer)))
+    (make-directory ladybug-profile-directory t)
+    (with-temp-buffer
+      (if (file-exists-p file) (insert-file-contents file) (insert ladybug--bookmarks-header))
+      (let ((last (car (last (seq-filter (lambda (b) (equal (car b) category))
+                                         (ladybug--bookmarks-scan))))))
+        (goto-char (if last (nth 3 last) (point-max)))
+        (when last (end-of-line))
+        (unless (bolp) (insert "\n"))
+        (insert line)
+        (unless (eq (char-after) ?\n) (insert "\n")))
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region nil nil file nil 'quiet)))
+    (when buffer (with-current-buffer buffer (revert-buffer t t t)))))
+
+(defun ladybug-bookmark (category)
+  "Bookmark this page under CATEGORY, with the title the site gave it."
+  (interactive
+   (progn
+     (unless (and (derived-mode-p 'ladybug-mode) ladybug--url) (user-error "No page here"))
+     (let* ((bookmarks (ladybug--bookmarks))
+            (old (seq-find (lambda (b) (equal (nth 2 b) ladybug--url)) bookmarks)))
+       (when old (user-error "Already bookmarked under %s" (car old)))
+       (list (completing-read "Bookmark under: " (seq-uniq (mapcar #'car bookmarks)))))))
+  (let ((category (string-trim (substring-no-properties category)))
+        (title (substring-no-properties
+                (ladybug--short-title (plist-get ladybug--page :title) ladybug--url))))
+    (when (string-empty-p category) (setq category "Unsorted"))
+    (ladybug--bookmarks-add category title (substring-no-properties ladybug--url))
+    (message "Bookmarked under %s: %s" category title)))
+
+(defun ladybug-edit-bookmarks ()
+  "Edit the bookmarks as text."
+  (interactive)
+  (let ((file (ladybug--bookmarks-file)))
+    (find-file file)
+    (when (and (not (file-exists-p file)) (zerop (buffer-size)))
+      (make-directory ladybug-profile-directory t)
+      (insert ladybug--bookmarks-header)
+      (normal-mode))))
+
+(defun ladybug--pages ()
+  "Pages to offer in the minibuffer, as (GROUP TITLE URL)."
+  (let* ((bookmarks (condition-case err (ladybug--bookmarks)
+                      ;; A typo in the file should not keep anyone from browsing.
+                      (user-error (display-warning 'ladybug (error-message-string err)) nil)))
+         (key (lambda (url) (string-remove-suffix "/" url)))
+         (titles (make-hash-table :test #'equal))
+         recent seen)
+    (pcase-dolist (`(,_ ,title ,url . ,_) bookmarks) (puthash (funcall key url) title titles))
+    (pcase-dolist (`(,title . ,url) ladybug--visited) (puthash (funcall key url) title titles))
+    (dolist (input ladybug-url-history)
+      (let ((url (ladybug--resolve input)))
+        (unless (or (member (funcall key url) seen) (length= recent 5))
+          (push (funcall key url) seen)
+          (push (list "Recent" (or (gethash (funcall key url) titles)
+                                   (if (equal input url) "" input))
+                      url)
+                recent))))
+    (dolist (b bookmarks) (push (funcall key (nth 2 b)) seen))
+    (append (nreverse recent)
+            (mapcar (lambda (b) (seq-take b 3)) (mapcan #'cdr (seq-group-by #'car bookmarks)))
+            (let ((seen (make-hash-table :test #'equal)) (known seen))
+              (dolist (url known) (puthash url t seen))
+              (cl-loop for (title . url) in ladybug--visited
+                       unless (gethash (funcall key url) seen)
+                       collect (list "Visited" title url))))))
+
+(defun ladybug--page-candidates ()
+  "The pages of `ladybug--pages' as strings with their title and URL in columns."
+  (let* ((pages (mapcar (pcase-lambda (`(,group ,title ,url))
+                          (list group (ladybug--short-title title url) (ladybug--sanitize url) url))
+                        (ladybug--pages)))
+         (column (+ 4 (apply #'max 0 (mapcar (lambda (p) (string-width (cadr p))) pages)))))
+    (mapcar (pcase-lambda (`(,group ,title ,shown ,url))
+              (propertize (concat title
+                                  (propertize " " 'display `(space :align-to ,column))
+                                  (propertize shown 'face (if (facep 'marginalia-file-name)
+                                                              'marginalia-file-name
+                                                            'completions-annotations)))
+                          'ladybug-group group 'ladybug-url url))
+            pages)))
+
 (defun ladybug--read-url (prompt)
-  (let* ((visited (mapcar (lambda (v) (cons (truncate-string-to-width
-                                             (format "%s  %s" (cdr v) (car v)) 160)
-                                            (cdr v)))
-                          ladybug--visited))
-         (here (thing-at-point 'url t))
-         (input (completing-read prompt
-                                 (lambda (string pred action)
-                                   (if (eq action 'metadata)
-                                       '(metadata (category . ladybug-page) (display-sort-function . identity))
-                                     (complete-with-action action visited string pred)))
-                                 nil nil nil 'ladybug-url-history here)))
-    (when (string-empty-p input) (user-error "Nothing to open"))
-    (or (cdr (assoc input visited)) (ladybug--resolve input))))
+  "Ask with PROMPT for a bookmark, a page seen before, a URL or a search."
+  (let* ((pages (ladybug--page-candidates))
+         (input (let ((history-add-new-input nil))
+                  (completing-read
+                   prompt
+                   (lambda (string pred action)
+                     (if (eq action 'metadata)
+                         `(metadata (category . ladybug-page)
+                                    (display-sort-function . identity)
+                                    (cycle-sort-function . identity)
+                                    (group-function
+                                     . ,(lambda (page transform)
+                                          (if transform page
+                                            (get-text-property 0 'ladybug-group page)))))
+                       (complete-with-action action pages string pred)))
+                   nil nil nil 'ladybug-url-history (thing-at-point 'url t))))
+         (page (car (member input pages)))
+         (url (and page (get-text-property 0 'ladybug-url page))))
+    (when (string-blank-p input) (user-error "Nothing to open"))
+    (let ((history-delete-duplicates t))
+      (add-to-history 'ladybug-url-history (or url (substring-no-properties input))))
+    (or url (ladybug--resolve input))))
 
 (defun ladybug--new-buffer (&optional tab)
   "Make a buffer for TAB, or for a tab yet to be opened."
@@ -1884,348 +2020,6 @@ With a prefix argument always take the PAGE."
                                                                 (format "%s=%s" (plist-get c :name) (plist-get c :value))))
                                                    cookies "; "))))))))
 
-;;;; Visual view
-
-;; The same page as Ladybird paints it, drawn by `ladybird
-;; --headless=terminal' in a ghostel terminal.  That is a second browser, so
-;; the tab is handed over: it starts from a throwaway profile whose database
-;; is given our logins, and on the way back its address (asked over the
-;; DevTools port) and whatever changed in its cookies and local storage are
-;; carried home.  What lives only in the page, such as half-filled forms and
-;; scroll position, stays behind.
-
-(declare-function ghostel-exec "ghostel")
-(declare-function ghostel-send-key "ghostel")
-(defvar ghostel-cell-pixel-scale)
-(defvar ghostel-exit-functions)
-(defvar ghostel-kill-buffer-on-exit)
-(defvar ghostel-query-before-killing)
-
-(defcustom ladybug-visual-program
-  (let ((next (expand-file-name "ladybird" (or (file-name-directory ladybug-driver-program) "/"))))
-    (if (file-executable-p next) next "ladybird"))
-  "The Ladybird browser executable."
-  :type 'string)
-
-(defvar-local ladybug--visual-tab nil "In a visual view, the buffer of its tab.")
-(defvar-local ladybug--visual-state nil
-  "In a visual view, a plist of :port :directory :seed :start and :url.")
-
-(defvar-keymap ladybug-visual-mode-map
-  "C-c C-v" #'ladybug-visual
-  "C-q" #'ladybug-visual)
-
-(define-minor-mode ladybug-visual-mode
-  "Keys for the visual view of a ladybug tab.
-C-c C-v and C-q return to the text; everything else goes to the page."
-  :lighter " Visual" :keymap ladybug-visual-mode-map)
-
-(defun ladybug-visual ()
-  "Switch this tab between text and the page as Ladybird paints it."
-  (interactive)
-  (cond (ladybug--visual-tab (ladybug--visual-leave))
-        ((not (derived-mode-p 'ladybug-mode)) (user-error "Not a ladybug buffer"))
-        ((buffer-live-p ladybug--visual) (switch-to-buffer ladybug--visual))
-        ((not (display-graphic-p)) (user-error "The visual view needs a graphical frame"))
-        ((not (require 'ghostel nil t)) (user-error "The visual view needs the ghostel package"))
-        ((not (ladybug--origin ladybug--url)) (user-error "Only web pages have a visual view"))
-        ((and ladybug--tab (ladybug--live-p))
-         (message "Opening the visual view…")
-         (ladybug--capture #'ladybug--visual-enter))
-        (t (ladybug--needs-page))))
-
-(defconst ladybug--same-site '("Default" "None" "Strict" "Lax") "In the order Ladybird numbers them.")
-
-(defun ladybug--visual-database (directory)
-  (expand-file-name "data/Ladybird.db" directory))
-
-(defun ladybug--cookie-key (cookie)
-  (list (plist-get cookie :domain) (plist-get cookie :path) (plist-get cookie :name)))
-
-(defun ladybug--visual-seed (directory cookies storage)
-  "Make a profile in DIRECTORY that holds COOKIES and STORAGE."
-  (let ((file (ladybug--visual-database directory))
-        (now (truncate (* 1000 (float-time)))) db)
-    (make-directory (file-name-directory file) t)
-    ;; Copy the engine's own database, so that the schema is always right.
-    (setq db (sqlite-open (ladybug--visual-database (expand-file-name ladybug-profile-directory))))
-    (unwind-protect (sqlite-execute db "VACUUM INTO ?" (list file)) (sqlite-close db))
-    (setq db (sqlite-open file))
-    (unwind-protect
-        (with-sqlite-transaction db
-          (sqlite-execute db "DELETE FROM Cookies")
-          (sqlite-execute db "DELETE FROM WebStorage")
-          (dolist (c cookies)
-            (sqlite-execute
-             db "INSERT OR REPLACE INTO Cookies (name, value, same_site, creation_time, last_access_time,
-expiry_time, domain, path, secure, http_only, host_only, persistent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
-             (list (plist-get c :name) (plist-get c :value)
-                   (or (seq-position ladybug--same-site (plist-get c :sameSite)) 0) now now
-                   (if (plist-get c :expiry) (* 1000 (truncate (plist-get c :expiry))) 32503680000000)
-                   (plist-get c :domain) (plist-get c :path)
-                   (if (plist-get c :secure) 1 0) (if (plist-get c :httpOnly) 1 0)
-                   (if (plist-get c :wide) 0 1) (if (plist-get c :expiry) 1 0))))
-          (dolist (s storage)
-            (pcase-dolist (`(,k ,v) (plist-get s :items))
-              (sqlite-execute
-               db "INSERT OR REPLACE INTO WebStorage (storage_endpoint, storage_key, bottle_key, bottle_value,
-last_access_time) VALUES (2,?,?,?,?)"
-               (list (plist-get s :origin) k v now)))))
-      (sqlite-close db))))
-
-(defun ladybug--visual-read (directory)
-  "The cookies and local storage of the profile in DIRECTORY, as a vault."
-  (let ((db (sqlite-open (ladybug--visual-database directory))) storage)
-    (unwind-protect
-        (list
-         :cookies
-         (mapcar
-          (pcase-lambda (`(,name ,value ,same-site ,expiry ,domain ,path ,secure ,http-only ,host-only ,persistent))
-            (list :name name :value value :path path :domain (string-remove-prefix "." domain)
-                  :secure (eql secure 1) :httpOnly (eql http-only 1)
-                  :sameSite (nth same-site ladybug--same-site)
-                  :expiry (and (eql persistent 1) (/ expiry 1000))
-                  :wide (eql host-only 0)))
-          (sqlite-select db "SELECT name, value, same_site, expiry_time, domain, path, secure, http_only,
-host_only, persistent FROM Cookies WHERE partition_key = ''"))
-         :storage
-         (progn
-           (pcase-dolist (`(,origin ,k ,v)
-                          (sqlite-select db "SELECT storage_key, bottle_key, bottle_value FROM WebStorage
-WHERE storage_endpoint = 2"))
-             (push (list k v) (alist-get origin storage nil nil #'equal)))
-           (mapcar (lambda (s) (list :origin (car s) :items (cdr s))) storage)))
-      (sqlite-close db))))
-
-(defun ladybug--visual-enter (live)
-  "Show this tab in the visual view.  LIVE are the cookies the page sees."
-  (ladybug--vault-save)
-  (let* ((tab (current-buffer)) (url ladybug--url) (host (ladybug--url-host url))
-         (vault (ladybug--vault-read))
-         (session (cl-loop for c in live
-                           unless (plist-get c :expiry)
-                           collect (let ((domain (string-remove-prefix "." (plist-get c :domain))))
-                                     (append (list :domain domain :wide (not (equal domain host))) c))))
-         (seed (list :cookies (append session (plist-get vault :cookies))
-                     :storage (plist-get vault :storage)))
-         (directory (with-file-modes #o700
-                      (make-temp-file (expand-file-name "visual-" ladybug-profile-directory) t)))
-         (port (let ((probe (make-network-process :name "ladybug-port" :server t :noquery t
-                                                  :host "127.0.0.1" :service t :family 'ipv4)))
-                 (prog1 (process-contact probe :service) (delete-process probe))))
-         (scale (if (integerp (bound-and-true-p ghostel-cell-pixel-scale)) ghostel-cell-pixel-scale
-                  (max 1 (ceiling (if (fboundp 'frame-scale-factor) (frame-scale-factor) 1)))))
-         (visual (generate-new-buffer (replace-regexp-in-string "\\`\\*ladybug" "*ladybug-visual" (buffer-name))))
-         (windows (get-buffer-window-list tab nil t)) started)
-    (unwind-protect
-        (progn
-          (with-file-modes #o700
-            (ladybug--visual-seed directory (plist-get seed :cookies) (plist-get seed :storage)))
-          ;; Shown first: the terminal takes its size from the window.
-          (dolist (w windows) (set-window-buffer w visual))
-          (with-current-buffer visual
-            (setq default-directory (file-name-as-directory directory))
-            (let ((process (ghostel-exec visual ladybug-visual-program
-                                         (list "--headless=terminal" "--profile-path" directory
-                                               (format "--devtools=%d" port)
-                                               (format "--device-pixel-ratio=%d" scale) url))))
-              (when (processp process) (set-process-query-on-exit-flag process nil)))
-            (setq-local ghostel-kill-buffer-on-exit t
-                        ghostel-query-before-killing nil)
-            (setq ladybug--visual-tab tab
-                  ladybug--visual-state (list :port port :directory directory :seed seed :start url :url nil))
-            (add-hook 'ghostel-exit-functions #'ladybug--visual-exited nil t)
-            (add-hook 'kill-buffer-hook #'ladybug--visual-finish nil t)
-            (ladybug-visual-mode)
-            ;; evil-ghostel would pass C-q on, and the address would be lost.
-            (when (fboundp 'evil-local-set-key)
-              (dolist (state '(insert normal))
-                (evil-local-set-key state (kbd "C-q") #'ladybug-visual))))
-          (setq ladybug--visual visual started t)
-          ;; Once it is gone its process id, which names the log, is too.
-          (run-at-time 1 nil (lambda ()
-                               (when (buffer-live-p visual)
-                                 (with-current-buffer visual
-                                   (when ladybug--visual-state
-                                     (setq ladybug--visual-state
-                                           (plist-put ladybug--visual-state :logs
-                                                      (ladybug--visual-logs directory))))))))
-          (message "C-c C-v returns to the text"))
-      (unless started
-        (dolist (w windows) (when (window-live-p w) (set-window-buffer w tab)))
-        (when (buffer-live-p visual) (let (kill-buffer-query-functions) (kill-buffer visual)))
-        (delete-directory directory t)))))
-
-(defun ladybug--visual-address (port callback)
-  "Ask the browser with DevTools PORT where it is; give CALLBACK a URL or nil."
-  (let ((data "") (asked nil) (finished nil) proc timer)
-    (cl-labels
-        ((finish (url)
-           (unless finished
-             (setq finished t)
-             (when timer (cancel-timer timer))
-             (when proc (delete-process proc))
-             (funcall callback url)))
-         (packets (_ text)
-           (setq data (concat data text))
-           ;; Packets look like 12:{"json":1}, counted in bytes.
-           (while (and (string-match "\\`\\([0-9]+\\):" data)
-                       (>= (length data) (+ (match-end 0) (string-to-number (match-string 1 data)))))
-             (let* ((start (match-end 0)) (end (+ start (string-to-number (match-string 1 data))))
-                    (packet (ignore-errors (ladybug--parse (substring data start end))))
-                    (tabs (plist-get packet :tabs)))
-               (setq data (substring data end))
-               (cond (tabs (finish (plist-get (or (seq-find (lambda (tab) (plist-get tab :selected)) tabs)
-                                                  (car (last tabs)))
-                                              :url)))
-                     ((not asked)
-                      (setq asked t)
-                      (let ((request "{\"to\":\"root\",\"type\":\"listTabs\"}"))
-                        (process-send-string proc (format "%d:%s" (length request) request)))))))))
-      (condition-case nil
-          (setq proc (make-network-process :name "ladybug-devtools" :host "127.0.0.1" :service port
-                                           :coding 'binary :noquery t :filter #'packets
-                                           :sentinel (lambda (&rest _) (finish nil)))
-                timer (run-at-time 1.5 nil #'finish nil))
-        (error (finish nil))))))
-
-(defun ladybug--visual-leave ()
-  "Ask the visual view where it is, then end it."
-  (let ((visual (current-buffer)))
-    (ladybug--visual-address
-     (plist-get ladybug--visual-state :port)
-     (lambda (url)
-       (when (buffer-live-p visual)
-         (with-current-buffer visual
-           (when (ladybug--origin url)
-             (setq ladybug--visual-state (plist-put ladybug--visual-state :url url)))
-           ;; Quitting properly writes the cookies out.
-           (ghostel-send-key "q" "ctrl")
-           (run-at-time 4 nil (lambda () (when (buffer-live-p visual) (kill-buffer visual))))))))))
-
-(defun ladybug--visual-exited (buffer &rest _)
-  (with-current-buffer buffer (ladybug--visual-finish)))
-
-(defun ladybug--visual-logs (directory)
-  "The logs in /tmp that the visual browser using DIRECTORY may write."
-  (cl-loop for pid in (list-system-processes)
-           for args = (alist-get 'args (process-attributes pid))
-           when (and args (string-search directory args))
-           collect (format "/tmp/ladybird-terminal-%d.log" pid)))
-
-(defun ladybug--visual-finish ()
-  "Bring the state of this visual view home and show its tab again."
-  (when-let* ((state ladybug--visual-state) (tab ladybug--visual-tab) (visual (current-buffer)))
-    (setq ladybug--visual-state nil)
-    (dolist (log (or (plist-get state :logs) (ladybug--visual-logs (plist-get state :directory))))
-      (ignore-errors (delete-file log)))
-    (let* ((directory (plist-get state :directory))
-           (url (or (plist-get state :url) (plist-get state :start)))
-           (delta (condition-case err
-                      (ladybug--visual-delta (plist-get state :seed) (ladybug--visual-read directory)
-                                             (list url (plist-get state :start)))
-                    (error (message "Logins of the visual view were not kept: %s" (error-message-string err))
-                           nil))))
-      ;; If the view was killed, the browser may take a moment to let go.
-      (run-at-time 3 nil (lambda () (ignore-errors (delete-directory directory t))))
-      (when delta
-        (push (list :delta delta) ladybug--captures)
-        (ladybug--vault-save)
-        (when ladybug--session
-          (setq ladybug--unrestored (append (ladybug--delta-entries delta (list url (plist-get state :start)))
-                                            ladybug--unrestored))))
-      (when (and (buffer-live-p tab) (eq visual (buffer-local-value 'ladybug--visual tab)))
-        (dolist (window (get-buffer-window-list visual nil t)) (set-window-buffer window tab))
-        (with-current-buffer tab
-          (setq ladybug--visual nil)
-          ;; Not a reload, which could send a form again.
-          (ladybug--load url)
-          (setq ladybug--restore t))))))
-
-(defun ladybug--visual-end-all ()
-  "End every visual view before Emacs exits, leaving no profile behind."
-  (dolist (buffer (buffer-list))
-    (when-let* ((state (buffer-local-value 'ladybug--visual-state buffer)))
-      (ignore-errors
-        (with-current-buffer (buffer-local-value 'ladybug--visual-tab buffer) (setq ladybug--visual nil))
-        (kill-buffer buffer))
-      (ignore-errors (delete-directory (plist-get state :directory) t)))))
-
-(add-hook 'kill-emacs-hook #'ladybug--visual-end-all)
-
-(defun ladybug--visual-sweep ()
-  "Delete throwaway profiles that a crash left behind."
-  (dolist (directory (file-expand-wildcards (expand-file-name "visual-*" ladybug-profile-directory)))
-    (when (time-less-p (* 24 60 60) (time-since (file-attribute-modification-time (file-attributes directory))))
-      (ignore-errors (delete-directory directory t)))))
-
-(defun ladybug--visual-delta (before after urls)
-  "What differs between the vaults BEFORE and AFTER, or nil.
-Only sites of URLS or with a saved login count; the rest are third
-parties whose cookies nobody will miss."
-  (let* ((sites (append (mapcar (lambda (u) (ladybug--site (ladybug--url-host u))) urls)
-                        (mapcar (lambda (c) (ladybug--site (plist-get c :domain))) (plist-get before :cookies))
-                        (mapcar (lambda (s) (ladybug--site (ladybug--url-host (plist-get s :origin))))
-                                (plist-get before :storage))))
-         (old (make-hash-table :test #'equal)) (new (make-hash-table :test #'equal))
-         changed gone stored)
-    (dolist (c (plist-get before :cookies)) (puthash (ladybug--cookie-key c) c old))
-    (dolist (c (plist-get after :cookies))
-      (let ((was (gethash (ladybug--cookie-key c) old)))
-        (puthash (ladybug--cookie-key c) c new)
-        (when (and (member (ladybug--site (plist-get c :domain)) sites)
-                   (not (and was (equal (plist-get was :value) (plist-get c :value))
-                             (eql (and (plist-get was :expiry) (truncate (plist-get was :expiry)))
-                                  (plist-get c :expiry)))))
-          (push (append c (list :scheme (plist-get was :scheme))) changed))))
-    (maphash (lambda (key c) (unless (gethash key new) (push c gone))) old)
-    (dolist (origin (delete-dups (mapcar (lambda (s) (plist-get s :origin))
-                                         (append (plist-get before :storage) (plist-get after :storage)))))
-      (when (member (ladybug--site (ladybug--url-host origin)) sites)
-        (cl-flet ((items (vault) (plist-get (cl-find origin (plist-get vault :storage) :test #'equal
-                                                     :key (lambda (s) (plist-get s :origin)))
-                                            :items)))
-          (let ((set (seq-remove (lambda (i) (or (member i (items before)) (> (length (cadr i)) 20000)))
-                                 (items after)))
-                (unset (seq-remove (lambda (k) (assoc k (items after))) (mapcar #'car (items before)))))
-            (when (or set unset) (push (list origin set unset) stored))))))
-    (when (or changed gone stored) (list :changed changed :gone gone :stored stored))))
-
-(defun ladybug--vault-apply (vault delta)
-  "Return VAULT with DELTA, from `ladybug--visual-delta', applied."
-  (let* ((changed (plist-get delta :changed))
-         (stale (mapcar #'ladybug--cookie-key (append changed (plist-get delta :gone))))
-         (storage (plist-get vault :storage)))
-    (pcase-dolist (`(,origin ,set ,unset) (plist-get delta :stored))
-      (let* ((entry (cl-find origin storage :key (lambda (s) (plist-get s :origin)) :test #'equal))
-             (items (append set (seq-remove (lambda (i) (or (assoc (car i) set) (member (car i) unset)))
-                                            (plist-get entry :items)))))
-        (setq storage (remq entry storage))
-        (when items (push (list :origin origin :items items) storage))))
-    (list :cookies (append (mapcar (lambda (c) (append (list :scheme (or (plist-get c :scheme) "https")) c))
-                                   (seq-filter (lambda (c) (plist-get c :expiry)) changed))
-                           (seq-remove (lambda (c) (member (ladybug--cookie-key c) stale))
-                                       (plist-get vault :cookies)))
-          :storage storage)))
-
-(defun ladybug--delta-entries (delta urls)
-  "Turn DELTA into entries for `ladybug--restore'.
-Prefer the origins of URLS, which certainly answer."
-  (let ((table (make-hash-table :test #'equal)))
-    (cl-flet* ((slot (origin) (or (gethash origin table) (puthash origin (list nil nil nil nil) table)))
-               (home (c) (let ((url (seq-find (lambda (u)
-                                                (let ((host (ladybug--url-host u)))
-                                                  (if (plist-get c :wide) (ladybug--host-within-p host (plist-get c :domain))
-                                                    (equal host (plist-get c :domain)))))
-                                              urls)))
-                           (if url (ladybug--origin url)
-                             (format "%s://%s" (or (plist-get c :scheme) "https") (plist-get c :domain))))))
-      (dolist (c (plist-get delta :changed)) (push c (nth 0 (slot (home c)))))
-      (dolist (c (plist-get delta :gone)) (push (plist-get c :name) (nth 2 (slot (home c)))))
-      (pcase-dolist (`(,origin ,set ,unset) (plist-get delta :stored))
-        (setf (nth 1 (slot origin)) set (nth 3 (slot origin)) unset)))
-    (let (entries) (maphash (lambda (origin data) (push (cons origin data) entries)) table) entries)))
-
 ;;;; Buffers as tabs
 
 (defun ladybug-switch ()
@@ -2250,10 +2044,6 @@ Prefer the origins of URLS, which certainly answer."
 (defun ladybug--killed ()
   "Close this buffer's tab, and the engine if it was the last."
   (when ladybug--spinner (cancel-timer ladybug--spinner))
-  (when (buffer-live-p ladybug--visual)
-    (let ((visual ladybug--visual))
-      (setq ladybug--visual nil)        ; do not come back to a dying buffer
-      (kill-buffer visual)))
   (when (and ladybug--tab ladybug--session (ladybug--live-p))
     (ladybug--enqueue ladybug--tab "DELETE" "/window" nil
                       (lambda (&rest _) (setq ladybug--current nil))))
@@ -2298,11 +2088,12 @@ Prefer the origins of URLS, which certainly answer."
     ("T" "za" ladybug-toggle-sections)
     ("R" "R" ladybug-toggle-article)
     ("I" "I" ladybug-toggle-images)
-    ("C-c C-v" "C-c C-v" ladybug-visual)
     ("S" "S" ladybug-screenshot)
     ("w" "yu" ladybug-copy-url)
     ("d" "d" ladybug-download)
     ("&" "&" ladybug-external)
+    ("a" "a" ladybug-bookmark)
+    ("A" "A" ladybug-edit-bookmarks)
     ("b" "gb" ladybug-switch)
     ("M-n" "gt" ladybug-next-tab)
     ("M-p" "gT" ladybug-previous-tab)

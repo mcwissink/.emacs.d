@@ -67,6 +67,12 @@
   "Text is never wider than this many columns."
   :type 'natnum)
 
+(defcustom ladybug-proportional t
+  "Whether prose is set in a proportional font, on graphical frames.
+The font is that of the face `ladybug-prose'.  Code, tables and form
+fields always keep the default font, so that they line up."
+  :type 'boolean)
+
 (defcustom ladybug-images t
   "Whether new buffers show content images."
   :type 'boolean)
@@ -83,6 +89,7 @@
   "Seconds after the last buffer is killed before the engine is stopped."
   :type 'natnum)
 
+(defface ladybug-prose '((t :inherit variable-pitch)) "Running text, if `ladybug-proportional'.")
 (defface ladybug-title '((t :inherit bold :height 1.5)) "Page titles.")
 (defface ladybug-h1 '((t :inherit outline-1 :weight bold :height 1.25)) "Level 1 and 2 headings.")
 (defface ladybug-h2 '((t :inherit outline-2 :weight bold :height 1.1)) "Level 3 headings.")
@@ -733,9 +740,14 @@ Reuse the current ladybug buffer unless NEW (the prefix argument)."
 
 ;;;###autoload
 (defun ladybug-browse-url (url &rest _)
-  "Browse URL in a new buffer; for `browse-url-browser-function'."
+  "Browse URL in a new buffer; for `browse-url-browser-function'.
+Links that belong to another program, such as tel:, go to the desktop."
   (interactive (browse-url-interactive-arg "URL: "))
-  (ladybug url t))
+  (if (let ((case-fold-search t))
+        (and (string-match-p "\\`[a-z][a-z0-9+-]*:" url)
+             (not (string-match-p "\\`\\(?:https?\\|file\\|data\\|about\\|localhost\\):" url))))
+      (browse-url-default-browser url)
+    (ladybug url t)))
 
 (defun ladybug--with-tab (callback)
   "Call CALLBACK once this buffer has an engine tab."
@@ -1018,6 +1030,75 @@ changed URL; `travel', the same but soon, as there may be no history; or
          (split-string (string-trim-right (buffer-string)) "\n"))))
    (split-string string "\n")))
 
+(defvar ladybug--prose-frame nil
+  "While drawing, the frame prose is measured for; nil for the default font.")
+(defvar ladybug--widths (make-hash-table :test #'equal)
+  "Face to a table of words to their width in pixels.")
+(defvar ladybug--widths-fonts nil "The fonts `ladybug--widths' holds for.")
+
+(defun ladybug--prose-setup (window)
+  "Prepare to draw prose for WINDOW; return its frame if it is proportional."
+  (let ((frame (if window (window-frame window) (selected-frame))))
+    (when (and ladybug-proportional (display-graphic-p frame))
+      (let ((fonts (cons frame (mapcar (lambda (face) (face-font face frame))
+                                       '(default ladybug-prose ladybug-title ladybug-h1 ladybug-h2 ladybug-code)))))
+        (unless (equal fonts ladybug--widths-fonts)
+          (clrhash ladybug--widths)
+          (setq ladybug--widths-fonts fonts)))
+      frame)))
+
+(defun ladybug--pixels (string start end)
+  "Width in pixels of STRING between START and END."
+  (let ((total 0))
+    (while (< start end)
+      (let* ((stop (next-single-property-change start 'face string end))
+             (face (get-text-property start 'face string))
+             (words (or (gethash face ladybug--widths)
+                        (puthash face (make-hash-table :test #'equal) ladybug--widths)))
+             (word (substring-no-properties string start stop)))
+        (cl-incf total (or (gethash word words)
+                           (puthash word
+                                    (with-selected-frame ladybug--prose-frame
+                                      (string-pixel-width (propertize word 'face face)))
+                                    words)))
+        (setq start stop)))
+    total))
+
+(defun ladybug--fill-pixels (string limit)
+  "Break STRING, without newlines, into lines at most LIMIT pixels wide."
+  (let ((size (length string)) (position 0) (line 0) (end 0) (x 0) lines)
+    (while (< position size)
+      (let* ((space (string-match "[ \t]*" string position))
+             (start (match-end 0))
+             (stop (cond ((>= start size) size)
+                         ;; Scripts without spaces may break after any letter.
+                         ((aref (char-category-set (aref string start)) ?|) (1+ start))
+                         (t (or (string-match "[ \t]\\|\\c|" string (1+ start)) size))))
+             (gap (if (= line end) 0 (ladybug--pixels string space start)))
+             (width (ladybug--pixels string start stop)))
+        (if (and (> end line) (> (+ x gap width) limit))
+            (progn (push (substring string line end) lines)
+                   (setq line start x width))
+          (when (= line end) (setq line start))
+          (cl-incf x (+ gap width)))
+        (setq end stop position stop)))
+    (nreverse (cons (string-trim-right (substring string line end)) lines))))
+
+(defun ladybug--prose (string &optional scale)
+  "Break STRING, running text, into lines that fit the page.
+SCALE is how much larger than the default its font is."
+  (if (not ladybug--prose-frame)
+      (ladybug--fill string (round (ladybug--width) (or scale 1)))
+    (let ((position 0) (size (length string))
+          (limit (* (ladybug--width) (frame-char-width ladybug--prose-frame))))
+      (while (< position size)
+        (let ((next (next-single-property-change position 'face string size)))
+          (unless (memq 'ladybug-code (ensure-list (get-text-property position 'face string)))
+            (add-face-text-property position next 'ladybug-prose t string))
+          (setq position next)))
+      (mapcan (lambda (paragraph) (ladybug--fill-pixels (string-trim paragraph) limit))
+              (split-string string "\n")))))
+
 (defun ladybug--width ()
   (max 12 (- ladybug--columns (string-width ladybug--indent))))
 
@@ -1066,13 +1147,13 @@ changed URL; `travel', the same but soon, as there may be no history; or
   "Draw BLOCK, ending at the start of a line."
   (pcase (plist-get block :t)
     ("p" (let ((text (ladybug--inline (plist-get block :c))))
-           (unless (string-blank-p text) (ladybug--paragraph text))))
+           (unless (string-blank-p text) (mapc #'ladybug--line (ladybug--prose text)))))
     ("h" (let* ((level (plist-get block :level))
                 (text (ladybug--inline (plist-get block :c)))
                 (face (cond ((<= level 2) 'ladybug-h1) ((= level 3) 'ladybug-h2) (t 'ladybug-h3)))
                 (start (point)))
            (add-face-text-property 0 (length text) face t text)
-           (mapc #'ladybug--line (ladybug--fill text (round (ladybug--width) (if (<= level 2) 1.25 1.1))))
+           (mapc #'ladybug--line (ladybug--prose text (if (<= level 2) 1.25 1.1)))
            (put-text-property start (1+ start) 'ladybug-heading level)))
     ("li" (ladybug--list block))
     ((or "quote" "dd")
@@ -1217,6 +1298,7 @@ changed URL; `travel', the same but soon, as there may be no history; or
          (window (get-buffer-window nil t))
          (page ladybug--page)
          (ladybug--indent "") (ladybug--first nil)
+         (ladybug--prose-frame (ladybug--prose-setup window))
          (ladybug--columns (min ladybug-width (if window (- (window-body-width window) 2) ladybug-width)))
          (spots (unless fresh
                   (mapcar (lambda (w)
@@ -1229,9 +1311,9 @@ changed URL; `travel', the same but soon, as there may be no history; or
     (ladybug--unmark)
     (with-silent-modifications
       (erase-buffer)
-      (dolist (line (ladybug--fill (ladybug--sanitize (or (plist-get page :title) ""))
-                                   (round ladybug--columns 1.5)))
-        (ladybug--line (propertize line 'face 'ladybug-title)))
+      (mapc #'ladybug--line
+            (ladybug--prose (propertize (ladybug--sanitize (or (plist-get page :title) "")) 'face 'ladybug-title)
+                            1.5))
       (ladybug--line
        (propertize (ladybug--sanitize
                     (string-join (seq-remove (lambda (s) (or (null s) (string-empty-p s)))
@@ -1248,9 +1330,11 @@ changed URL; `travel', the same but soon, as there may be no history; or
       (ladybug--blocks (plist-get page :main))
       (when (and (null (plist-get page :main)) (null (plist-get page :dialog)) (not ladybug--loading))
         (ladybug--gap)
-        (ladybug--paragraph
-         (propertize "Nothing readable here. It may be a drawing, a video, or a bot check: S shows a screenshot, & opens the page in the desktop browser."
-                     'face 'ladybug-meta)))
+        (mapc
+         #'ladybug--line
+         (ladybug--prose
+          (propertize "Nothing readable here. It may be a drawing, a video, or a bot check: S shows a screenshot, & opens the page in the desktop browser."
+                      'face 'ladybug-meta))))
       (unless ladybug--article
         (ladybug--gap)
         (ladybug--draw-sections))

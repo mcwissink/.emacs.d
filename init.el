@@ -251,7 +251,9 @@ as input."
 
 (use-package ladybug
   :load-path "~/.emacs.d/lisp"
-  :commands (ladybug ladybug-browse-url ladybug-bookmark-jump))
+  :commands (ladybug ladybug-browse-url ladybug-bookmark-jump)
+  :init
+  (setq browse-url-browser-function #'ladybug-browse-url))
 
 (use-package tramp
   :ensure t

@@ -220,11 +220,6 @@ as input."
   (prog-mode . (lambda ()
                  (add-hook 'before-save-hook #'eglot-format-buffer nil t))))
 
-(use-package consult-gh
-  :ensure t
-  :custom
-  (consult-gh-prioritize-local-folder t))
-
 (use-package ghostel
   :ensure t
   :config
@@ -253,6 +248,10 @@ as input."
   :load-path "~/.emacs.d/lisp"
   :after consult
   :commands yank-buffer-path)
+
+(use-package ladybug
+  :load-path "~/.emacs.d/lisp"
+  :commands (ladybug ladybug-browse-url ladybug-bookmark-jump))
 
 (use-package tramp
   :ensure t

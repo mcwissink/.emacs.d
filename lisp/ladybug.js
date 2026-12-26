@@ -17,11 +17,17 @@ const S = window[KEY] || (() => {
   const state = { ids: new WeakMap(), els: new Map(), next: 1, changed: performance.now(), changes: 0,
                   doc: Math.random().toString(36).slice(2) };
   Object.defineProperty(window, KEY, { value: state });
-  new MutationObserver(() => { state.changed = performance.now(); state.changes++; })
-    .observe(document, { childList: true, subtree: true, characterData: true,
-                         // Not class or style: animations never rest.
-                         attributeFilter: ["open", "hidden", "disabled", "aria-expanded",
-                                           "aria-checked", "aria-selected", "aria-pressed"] });
+  const observer = new MutationObserver(() => { state.changed = performance.now(); state.changes++; });
+  const watched = new WeakSet();        // a shadow root has to be watched on its own
+  state.watch = root => {
+    if (watched.has(root)) return;
+    watched.add(root);
+    observer.observe(root, { childList: true, subtree: true, characterData: true,
+                             // Not class or style: animations never rest.
+                             attributeFilter: ["open", "hidden", "disabled", "aria-expanded",
+                                               "aria-checked", "aria-selected", "aria-pressed"] });
+  };
+  state.watch(document);
   return state;
 })();
 
@@ -44,7 +50,7 @@ const clean = s => (s || "").replace(/\s+/g, " ").trim();
 
 const words = list => new RegExp(`(^|[^a-z])(${list})([^a-z]|$)`, "i");
 
-const CONSENT = words("cookies?|consent|gdpr|ccpa|onetrust|cookiebot|didomi|truste|usercentrics|cmp|qc-cmp2?|sp_message\\w*|privacy-?(banner|notice|popup)");
+const CONSENT = words("cookies?|consent|gdpr|ccpa|onetrust|cookiebot|didomi|truste|usercentrics|cmp(box|wrapper)\\w*|qc-cmp2?|sp_message\\w*|privacy-?(banner|notice|popup)");
 const CRUFT = words("ads?|advert\\w*|adsbygoogle|ad-?(slot|unit|container|wrapper|banner)|dfp|taboola|outbrain|sponsor(ed)?(-\\w+)?|promo(ted|tion)?|paywall-?prompt|newsletter(-\\w+)?|signup-?(prompt|banner)|social(-?(share|links|bar|media|icons))?|share(-?(bar|buttons?|tools|links|widget))|sharing|sharedaddy|addtoany|addthis|app-?banner|smart-?banner|skip-?(link|nav|to-?content)s?|back-?to-?top|mw-editsection|mw-jump-link|noprint-ad|feedback-?(widget|prompt)|chat-?widget|intercom\\w*");
 const RELATED = words("related|recommend(ed|ations?)|read-?(more|next)|more-?(stories|from|articles)|trending|most-?(read|popular)|you-?may|suggested");
 const NAVISH = words("nav|navbar|navigation|menu|topbar|breadcrumbs?|toc|sidebar|side-?bar|footer|pagination");
@@ -85,7 +91,7 @@ const isInline = s => s.display.startsWith("inline") || s.display === "contents"
   || s.display.startsWith("ruby");
 
 const childrenOf = el => {
-  if (el.shadowRoot) return el.shadowRoot.childNodes;
+  if (el.shadowRoot) { S.watch(el.shadowRoot); return el.shadowRoot.childNodes; }
   if (el.tagName === "SLOT") {
     const given = el.assignedNodes();
     if (given.length) return given;
@@ -106,6 +112,23 @@ const textLen = el => {
     lengths.set(el, n);
   }
   return n;
+};
+// innerText and textContent know nothing of web components: the label of a
+// <button><slot></slot></button> belongs to the element around the button.
+const drawnText = el => {
+  let out = "";
+  for (const c of childrenOf(el)) {
+    if (c.nodeType === 3) out += c.data;
+    else if (c.nodeType === 1 && !NEVER.has(c.tagName) && !hidden(c) && css(c).visibility === "visible")
+      out += isInline(css(c)) ? drawnText(c) : ` ${drawnText(c)} `;
+  }
+  return out;
+};
+const shownText = el => (!el.querySelector("slot") && clean(el.innerText)) || clean(drawnText(el));
+// closest(), looking out through shadow roots.
+const within = (el, selector) => {
+  for (; el; el = el.getRootNode().host) if (el.closest(selector)) return true;
+  return false;
 };
 const linkDensity = el => {
   let n = 0;
@@ -539,9 +562,13 @@ const extract = opts => {
       if (el.contains(el.control)) walk(el.control, ctx);
       return;
     }
+    if (tag === "LABEL" && !el.control) {   // one that a component ties to its field by script
+      const last = out.blocks[out.blocks.length - 1];
+      if (last?.t === "field" && last.label && last.label === shownText(el)) return;
+    }
     if (tag === "BUTTON" || tag === "SUMMARY" || /^(button|tab|menuitem|option|combobox)$/.test(role) && !el.querySelector("input")) {
-      const label = clean(el.innerText).slice(0, 120) || clean(el.getAttribute("aria-label") || el.title);
-      if (!label || (JUNK_LABEL.test(label) && !el.closest("form,[role=dialog],dialog"))) return;
+      const label = shownText(el).slice(0, 120) || clean(el.getAttribute("aria-label") || el.title);
+      if (!label || (JUNK_LABEL.test(label) && !within(el, "form,[role=dialog],dialog"))) return;
       const item = { btn: refOf(el), x: label };
       const open = tag === "SUMMARY" ? (el.parentElement.open ? "true" : "false") : el.getAttribute("aria-expanded");
       if (open) item.open = open === "true" ? 1 : 0;
@@ -553,7 +580,7 @@ const extract = opts => {
       return;
     }
     if (tag === "A" && el.hasAttribute("href")) {
-      const label = clean(el.textContent);
+      const label = clean(el.textContent) || clean(drawnText(el));
       if (label ? JUNK_LABEL.test(label) && label.toLowerCase() !== "x" || CRUFT.test(nameOf(el)) && /skip|jump/i.test(nameOf(el))
                 : !el.querySelector("img,svg") && !el.getAttribute("aria-label")) return;
       const link = { ref: refOf(el), href: el.href };
@@ -707,13 +734,24 @@ const setValue = (el, value) => {
 
 const formOf = el => el.form || el.closest("form");
 
+// What Enter does in a browser: the page hears the key first, and a form of
+// several fields without a submit button is left to the page's own scripts.
+// Submitting such a form regardless could put a password in the address.
 const submit = el => {
   const form = formOf(el);
-  const button = form && [...form.elements].find(b => /^(submit|image)$/.test(b.type) && !b.disabled);
+  const buttons = form ? [...form.elements].filter(b => /^(submit|image)$/.test(b.type)) : [];
+  if (!(el.tagName === "TEXTAREA" && buttons.length)) {
+    const key = t => fire(el, t, KeyboardEvent, { key: "Enter", code: "Enter", keyCode: 13, which: 13 });
+    const go = key("keydown") && key("keypress");
+    key("keyup");
+    if (!go) return;
+  }
+  if (!form) return;
+  const button = buttons.find(b => !b.disabled);
   if (button) button.click();
-  else if (form) form.requestSubmit();
-  else for (const t of ["keydown", "keypress", "keyup"])
-    fire(el, t, KeyboardEvent, { key: "Enter", code: "Enter", keyCode: 13, which: 13 });
+  else if (!buttons.length && [...form.elements].filter(e => e.tagName === "INPUT"
+             && !/^(hidden|checkbox|radio|button|reset|file|color|range)$/.test(e.type)).length < 2)
+    form.requestSubmit();
 };
 
 // What the browser would complain about in a bubble we cannot see.

@@ -18,6 +18,9 @@
 ;; Ads, consent banners, share buttons and other decoration are dropped.
 ;; Every buffer is one engine tab: killing the buffer closes the tab.
 ;;
+;; `ladybug-screenshot' shows the page as it would look elsewhere; clicking in
+;; the picture clicks in the page.
+;;
 ;; Start with M-x ladybug.  To use it for links everywhere in Emacs:
 ;;     (setq browse-url-browser-function #'ladybug-browse-url)
 ;;
@@ -35,6 +38,7 @@
 (require 'url-parse)
 (require 'url-util)
 (require 'browse-url)
+(require 'image-mode)
 
 (declare-function evil-define-key* "evil-core")
 (declare-function evil-set-initial-state "evil-core")
@@ -361,6 +365,7 @@ CALLBACK receives a value and an error plist, in the buffer current now."
 (defvar-local ladybug--open nil "Kinds of the sections that are unfolded.")
 (defvar-local ladybug--article nil "Non-nil in article view.")
 (defvar-local ladybug--show-images t)
+(defvar-local ladybug--drawn-columns nil "The width this buffer was last drawn for.")
 (defvar-local ladybug--positions nil "Alist of URL to point, for going back.")
 (defvar-local ladybug--restore nil "Non-nil if the next page is a revisit.")
 (defvar ladybug--visited nil "Visited pages, newest first, as (TITLE . URL).")
@@ -808,19 +813,53 @@ END is the position after the entry.  Signal a `user-error' at a mistake."
                        collect (list "Visited" title url))))))
 
 (defun ladybug--page-candidates ()
-  "The pages of `ladybug--pages' as strings with their title and URL in columns."
-  (let* ((pages (mapcar (pcase-lambda (`(,group ,title ,url))
-                          (list group (ladybug--short-title title url) (ladybug--sanitize url) url))
-                        (ladybug--pages)))
-         (column (+ 4 (apply #'max 0 (mapcar (lambda (p) (string-width (cadr p))) pages)))))
-    (mapcar (pcase-lambda (`(,group ,title ,shown ,url))
-              (propertize (concat title
-                                  (propertize " " 'display `(space :align-to ,column))
-                                  (propertize shown 'face (if (facep 'marginalia-file-name)
-                                                              'marginalia-file-name
-                                                            'completions-annotations)))
-                          'ladybug-group group 'ladybug-url url))
-            pages)))
+  "The titles of `ladybug--pages', each different, with the rest as properties."
+  (let ((used (make-hash-table :test #'equal)))
+    (mapcar (pcase-lambda (`(,group ,title ,url))
+              (let* ((title (ladybug--short-title title url)) (name title) (n 1))
+                (while (gethash name used)
+                  (setq name (format "%s<%d>" title (cl-incf n))))
+                (puthash name t used)
+                (propertize name 'ladybug-group group 'ladybug-url url)))
+            (ladybug--pages))))
+
+(defun ladybug--page-table (pages)
+  "A completion table of PAGES: titles, annotated with URLs that match too."
+  (let* ((column (+ 4 (apply #'max 0 (mapcar #'string-width pages))))
+         (url (lambda (page) (ladybug--sanitize (or (get-text-property 0 'ladybug-url page) ""))))
+         (affixate
+          (lambda (shown)
+            (mapcar (lambda (page)
+                      (list page ""
+                            (concat (propertize " " 'display `(space :align-to ,column))
+                                    (propertize (funcall url page)
+                                                'face (if (facep 'marginalia-file-name)
+                                                          'marginalia-file-name
+                                                        'completions-annotations)))))
+                    shown))))
+    (lambda (string pred action)
+      (cond
+       ((eq action 'metadata)
+        `(metadata (category . ladybug-page)
+                   (display-sort-function . identity)
+                   (cycle-sort-function . identity)
+                   (affixation-function . ,affixate)
+                   (group-function
+                    . ,(lambda (page transform)
+                         (if transform page (get-text-property 0 'ladybug-group page))))))
+       ;; Styles such as orderless pass their patterns in `completion-regexp-list'.
+       ;; Try them on the URL as well, though only the title is the candidate.
+       ((and (eq action t) completion-regexp-list)
+        (let ((regexps completion-regexp-list)
+              (completion-regexp-list nil)
+              (case-fold-search completion-ignore-case))
+          (all-completions
+           string pages
+           (lambda (page)
+             (let ((text (concat page " " (funcall url page))))
+               (and (seq-every-p (lambda (regexp) (string-match-p regexp text)) regexps)
+                    (or (null pred) (funcall pred page))))))))
+       (t (complete-with-action action pages string pred))))))
 
 (defun ladybug--read-url (prompt)
   "Ask with PROMPT for a bookmark, a page seen before, a URL or a search."
@@ -828,16 +867,7 @@ END is the position after the entry.  Signal a `user-error' at a mistake."
          (input (let ((history-add-new-input nil))
                   (completing-read
                    prompt
-                   (lambda (string pred action)
-                     (if (eq action 'metadata)
-                         `(metadata (category . ladybug-page)
-                                    (display-sort-function . identity)
-                                    (cycle-sort-function . identity)
-                                    (group-function
-                                     . ,(lambda (page transform)
-                                          (if transform page
-                                            (get-text-property 0 'ladybug-group page)))))
-                       (complete-with-action action pages string pred)))
+                   (ladybug--page-table pages)
                    nil nil nil 'ladybug-url-history (thing-at-point 'url t))))
          (page (car (member input pages)))
          (url (and page (get-text-property 0 'ladybug-url page))))
@@ -949,12 +979,27 @@ changed URL; `travel', the same but soon, as there may be no history; or
                          (ladybug--target (ladybug--awaiting ladybug--target))
                          (t (ladybug--awaiting ladybug--url))))
     (cl-labels
-        ((again (delay)
+        ((after (delay function)
            (run-at-time delay nil
                         (lambda ()
                           (when (buffer-live-p buffer)
                             (with-current-buffer buffer
-                              (when (= serial ladybug--watch) (tick)))))))
+                              (when (= serial ladybug--watch) (funcall function)))))))
+         (again (delay) (after delay #'tick))
+         ;; Applications may fetch what matters long after they look settled.
+         (linger (delays)
+           (when delays
+             (after (car delays)
+                    (lambda ()
+                      (ladybug--run
+                       "status" nil
+                       (lambda (value err)
+                         (when (= serial ladybug--watch)
+                           (when (and value (not err)
+                                      (< (plist-get (ladybug--parse value) :quiet)
+                                         (* 1000 (+ 1 (car delays)))))
+                             (ladybug--extract nil))
+                           (linger (cdr delays)))))))))
          (tick ()
            (ladybug--run "status" nil
                          (lambda (value err)
@@ -991,19 +1036,14 @@ changed URL; `travel', the same but soon, as there may be no history; or
                (ladybug--extract
                 (lambda (page)
                   (when (= serial ladybug--watch)
-                    (if (and (zerop (or (plist-get page :size) 0)) (< (- elapsed arrived) 8))
+                    (if (and (not (plist-get page :main)) (not (plist-get page :dialog))
+                             (< (- elapsed arrived) 8))
                         (again 0.4)     ; an application still starting up
                       (ladybug--loaded)
                       (unless (plist-get page :main) (ladybug--render)) ; say so
                       (ladybug--adopt-popups)
                       (ladybug--capture)
-                      ;; Once more, for whatever trickles in late.
-                      (run-at-time 2.5 nil
-                                   (lambda ()
-                                     (when (buffer-live-p buffer)
-                                       (with-current-buffer buffer
-                                         (when (= serial ladybug--watch)
-                                           (ladybug--extract nil)))))))))))
+                      (linger '(2.5 3 4 6 9 14 20)))))))
               ((and (not (equal (plist-get status :ready) "loading"))
                     (or (not drawn)
                         ;; Effects of a click should show promptly.
@@ -1435,7 +1475,7 @@ SCALE is how much larger than the default its font is."
          (page ladybug--page)
          (ladybug--indent "") (ladybug--first nil)
          (ladybug--prose-frame (ladybug--prose-setup window))
-         (ladybug--columns (min ladybug-width (if window (- (window-body-width window) 2) ladybug-width)))
+         (ladybug--columns (setq ladybug--drawn-columns (ladybug--fit-columns window)))
          (spots (unless fresh
                   (mapcar (lambda (w)
                             (list w (ladybug--spot (if w (window-point w) (point)))
@@ -1469,7 +1509,7 @@ SCALE is how much larger than the default its font is."
         (mapc
          #'ladybug--line
          (ladybug--prose
-          (propertize "Nothing readable here. It may be a drawing, a video, or a bot check: S shows a screenshot, & opens the page in the desktop browser."
+          (propertize "Nothing readable here yet. Press . to look again. It may also be a drawing, a video, or a bot check: S shows a screenshot, & opens the page in the desktop browser."
                       'face 'ladybug-meta))))
       (unless ladybug--article
         (ladybug--gap)
@@ -1945,23 +1985,127 @@ With a prefix argument open it in a NEW buffer."
   (setq ladybug--show-images (not ladybug--show-images))
   (ladybug--render))
 
-(defun ladybug-screenshot ()
-  "Show the page as the engine paints it."
-  (interactive)
-  (ladybug--needs-page)
-  (let ((title (plist-get ladybug--page :title)))
+;; A screenshot takes clicks, for what cannot be drawn as text: maps, canvas
+;; applications, and frames of other sites.
+
+(defvar-local ladybug--shot-page nil "The page buffer this screenshot shows.")
+(defvar-local ladybug--shot-size nil "Width and height of the screenshot, in pixels.")
+(defvar-local ladybug--shot-serial 0 "Counts clicks; outdated follow-ups are dropped.")
+
+(defvar-keymap ladybug-screenshot-mode-map
+  "<down-mouse-1>" #'ignore
+  "<mouse-1>" #'ladybug-screenshot-click
+  "<double-mouse-1>" #'ladybug-screenshot-click
+  "<triple-mouse-1>" #'ladybug-screenshot-click
+  "." #'ladybug-screenshot-refresh)
+
+(define-derived-mode ladybug-screenshot-mode image-mode "Ladybug-Shot"
+  "A picture of a page.  Clicking in it clicks in the page."
+  (setq-local revert-buffer-function (lambda (&rest _) (ladybug-screenshot-refresh))))
+
+(defun ladybug--shot-draw (data page title)
+  "Show the PNG image DATA of the buffer PAGE, titled TITLE, in this buffer."
+  (let ((inhibit-read-only t) (known (derived-mode-p 'ladybug-screenshot-mode)))
+    (unless (and known (equal data (buffer-substring-no-properties (point-min) (point-max))))
+      (unless known (fundamental-mode))
+      (erase-buffer)
+      (set-buffer-multibyte nil)
+      (insert data)
+      (set-buffer-modified-p nil)
+      ;; The mode itself would forget how the image is zoomed and scrolled.
+      (if known (image-toggle-display-image) (ladybug-screenshot-mode)))
+    (cl-flet ((int (at) (cl-loop for i from at below (+ at 4) for n = (aref data i)
+                                 then (+ (* 256 n) (aref data i)) finally return n)))
+      (setq ladybug--shot-size (cons (int 16) (int 20))))
+    (setq ladybug--shot-page page
+          header-line-format
+          (concat (string-replace "%" "%%" (ladybug--sanitize (or title "")))
+                  (propertize "  click works in the page, . looks again, q closes"
+                              'face 'ladybug-meta)))))
+
+(defun ladybug--shoot (callback)
+  "Take a screenshot of this page and call CALLBACK in its buffer."
+  (let ((page (current-buffer)))
     (ladybug--request ladybug--tab "GET" "/screenshot" nil
                       (lambda (value err)
                         (if err (message "%s" (plist-get err :message))
-                          (with-current-buffer (get-buffer-create "*ladybug-screenshot*")
-                            (let ((inhibit-read-only t))
-                              (fundamental-mode)
-                              (erase-buffer)
-                              (set-buffer-multibyte nil)
-                              (insert (base64-decode-string value))
-                              (image-mode)
-                              (setq header-line-format (string-replace "%" "%%" (ladybug--sanitize (or title "")))))
-                            (pop-to-buffer (current-buffer))))))))
+                          (let ((title (plist-get ladybug--page :title)))
+                            (with-current-buffer (get-buffer-create "*ladybug-screenshot*")
+                              (ladybug--shot-draw (base64-decode-string value) page title)
+                              (funcall callback))))))))
+
+(defun ladybug-screenshot ()
+  "Show the page as the engine paints it.  Clicks there reach the page."
+  (interactive)
+  (ladybug--needs-page)
+  (ladybug--shoot (lambda ()
+                    (cl-incf ladybug--shot-serial)
+                    (pop-to-buffer (current-buffer)))))
+
+(defmacro ladybug--in-shot-page (&rest body)
+  "Run BODY in the page that this screenshot shows."
+  (declare (indent 0))
+  `(progn
+     (unless (buffer-live-p ladybug--shot-page) (user-error "That page is closed"))
+     (with-current-buffer ladybug--shot-page
+       (ladybug--needs-page)
+       ,@body)))
+
+(defun ladybug-screenshot-refresh ()
+  "Take the screenshot again."
+  (interactive nil ladybug-screenshot-mode)
+  (ladybug--in-shot-page (ladybug--shoot #'ignore)))
+
+(defun ladybug--shot-point (posn)
+  "The place in the page, as (X . Y), at the mouse position POSN."
+  (let ((at (posn-object-x-y posn)) (size (posn-object-width-height posn)))
+    (when (and (posn-image posn) ladybug--shot-size (> (car size) 0) (> (cdr size) 0))
+      (cl-flet ((scale (n of real) (max 0 (min (1- real) (/ (* n real) of)))))
+        (cons (scale (car at) (car size) (car ladybug--shot-size))
+              (scale (cdr at) (cdr size) (cdr ladybug--shot-size)))))))
+
+(defun ladybug-screenshot-click (event)
+  "Click in the page where EVENT is in its picture."
+  (interactive "e" ladybug-screenshot-mode)
+  (let ((shot (window-buffer (posn-window (event-start event)))))
+    (with-current-buffer shot
+      (when-let* ((place (ladybug--shot-point (event-start event))))
+        (let ((serial (cl-incf ladybug--shot-serial)))
+          (ladybug--in-shot-page
+            (ladybug--remember-position)
+            (setq ladybug--message nil ladybug--target nil)
+            (ladybug--busy "Working")
+            (let ((old ladybug--doc))
+              (ladybug--request
+               ladybug--tab "POST" "/actions"
+               (ladybug--json
+                (list :actions
+                      (vector (list :type "pointer" :id "mouse"
+                                    :parameters '(:pointerType "mouse")
+                                    :actions
+                                    (vector (list :type "pointerMove" :duration 0
+                                                  :x (car place) :y (cdr place))
+                                            '(:type "pointerDown" :button 0)
+                                            '(:type "pointerUp" :button 0))))))
+               (lambda (_ err)
+                 (if err (progn (ladybug--idle (plist-get err :message))
+                                (message "%s" (plist-get err :message)))
+                   (ladybug--watch 'change old)
+                   (ladybug--shot-follow shot serial '(0.3 1 2 3 5))))))))))))
+
+(defun ladybug--shot-follow (shot serial delays)
+  "Update the buffer SHOT after each of DELAYS, unless SERIAL is outdated."
+  (when delays
+    (run-at-time
+     (car delays) nil
+     (lambda ()
+       (when (and (buffer-live-p shot) (get-buffer-window shot t))
+         (with-current-buffer shot
+           (when (and (= serial ladybug--shot-serial) (buffer-live-p ladybug--shot-page))
+             (with-current-buffer ladybug--shot-page
+               (when (and ladybug--tab (ladybug--live-p))
+                 (ladybug--shoot
+                  (lambda () (ladybug--shot-follow shot serial (cdr delays)))))))))))))
 
 (defun ladybug--url-at-point ()
   (let ((href (plist-get (ladybug--item) :href)))
@@ -2100,6 +2244,22 @@ With a prefix argument always take the PAGE."
     ("q" "q" quit-window))
   "Keys of `ladybug-mode': plain, in evil normal state, and command.")
 
+(defun ladybug--fit-columns (window)
+  "How wide to draw in WINDOW, which may be nil."
+  (min ladybug-width (if window (- (window-body-width window) 2) ladybug-width)))
+
+(defun ladybug--resized (window)
+  "Redraw soon if WINDOW, showing this buffer, now needs another width."
+  (let ((buffer (window-buffer window)))
+    (run-at-time 0.1 nil
+                 (lambda ()
+                   (when (buffer-live-p buffer)
+                     (with-current-buffer buffer
+                       (when-let* ((window (get-buffer-window nil t)))
+                         (when (and ladybug--page ladybug--drawn-columns
+                                    (/= ladybug--drawn-columns (ladybug--fit-columns window)))
+                           (ladybug--render)))))))))
+
 (defvar ladybug-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map special-mode-map)
@@ -2127,12 +2287,18 @@ With evil, normal state has its own keys; see `ladybug--bindings'."
               ladybug--serial (cl-incf ladybug--serials))
   (buffer-disable-undo)
   (when (fboundp 'display-line-numbers-mode) (display-line-numbers-mode -1))
+  (add-hook 'window-size-change-functions #'ladybug--resized nil t)
   (add-hook 'kill-buffer-hook #'ladybug--killed nil t))
 
 (with-eval-after-load 'evil
   (evil-set-initial-state 'ladybug-mode 'normal)
   (pcase-dolist (`(,_ ,key ,command) ladybug--bindings)
-    (evil-define-key* 'normal ladybug-mode-map (kbd key) command)))
+    (evil-define-key* 'normal ladybug-mode-map (kbd key) command))
+  (evil-set-initial-state 'ladybug-screenshot-mode 'normal)
+  (dolist (key '("<down-mouse-1>" "<mouse-1>" "<double-mouse-1>" "<triple-mouse-1>" "."))
+    (evil-define-key* 'normal ladybug-screenshot-mode-map
+      (kbd key) (keymap-lookup ladybug-screenshot-mode-map key)))
+  (evil-define-key* 'normal ladybug-screenshot-mode-map "q" #'quit-window))
 
 (provide 'ladybug)
 ;;; ladybug.el ends here

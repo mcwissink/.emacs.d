@@ -249,11 +249,11 @@ as input."
   :after consult
   :commands yank-buffer-path)
 
-(use-package ladybug
+(use-package foxel
   :load-path "~/.emacs.d/lisp"
-  :commands (ladybug ladybug-browse-url ladybug-bookmark-jump)
+  :commands (foxel foxel-browse-url foxel-bookmark-jump)
   :init
-  (setq browse-url-browser-function #'ladybug-browse-url))
+  (setq browse-url-browser-function #'foxel-browse-url))
 
 (use-package tramp
   :ensure t

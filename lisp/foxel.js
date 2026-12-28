@@ -1,4 +1,4 @@
-// ladybug.js --- in-page half of ladybug.el
+// foxel.js --- in-page half of foxel.el
 //
 // The body of a function run inside the page by WebDriver "execute script".
 // arguments[0] is the operation, arguments[1] its argument object.
@@ -12,7 +12,7 @@
 //          any block may carry ids:[...], the #fragment targets it stands for
 //   inline "text" or {x:text, b,i,c,s, href,ref} or {btn:ref,x} or {field:{...}}
 
-const KEY = Symbol.for("ladybug");
+const KEY = Symbol.for("foxel");
 const S = window[KEY] || (() => {
   const state = { ids: new WeakMap(), els: new Map(), next: 1, changed: performance.now(), changes: 0,
                   doc: Math.random().toString(36).slice(2) };
@@ -772,7 +772,10 @@ switch (op) {
     const r = {
       doc: S.doc, url: location.href, ready: document.readyState, type: document.contentType,
       quiet: Math.round(performance.now() - S.changed), changes: S.changes, secure: isSecureContext,
-      failed: document.URL.startsWith("about:error") ? clean(document.body?.innerText).slice(0, 300) : "",
+      // Firefox's error page is written by a script, but its address holds the reason.
+      failed: /^about:(net|cert)error/.test(document.documentURI)
+        ? clean(new URLSearchParams(document.documentURI.split("?")[1]).get("d")).slice(0, 300) || "The address could not be loaded."
+        : "",
     };
     if (op === "extract") r.page = extract(arg);
     return JSON.stringify(r);
@@ -807,18 +810,6 @@ switch (op) {
   case "submit": {
     const el = byRef(arg.ref);
     return el ? invalid(el) || later(() => submit(el)) : { gone: 1 };
-  }
-  case "storage": {
-    const items = [];
-    try {
-      let size = 0;
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i), v = localStorage.getItem(k);
-        // Logins are small; caches are not worth carrying around.
-        if (k.length + v.length < 20000 && (size += k.length + v.length) < 200000) items.push([k, v]);
-      }
-    } catch {}
-    return { origin: location.origin, items };
   }
   case "forget":
     try { localStorage.clear(); sessionStorage.clear(); } catch {}

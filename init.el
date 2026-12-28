@@ -212,8 +212,18 @@ as input."
   (fset #'jsonrpc--log-event #'ignore)
   :hook
   (prog-mode . eglot-ensure)
-  (prog-mode . (lambda ()
-                 (add-hook 'before-save-hook #'eglot-format-buffer nil t))))
+  ;;(prog-mode . (lambda ()
+  ;;(add-hook 'before-save-hook #'eglot-format-buffer nil t)))
+)
+
+(use-package consult-gh
+  :ensure t
+  :after evil
+  :custom
+  (consult-gh-prioritize-local-folder t)
+  :config
+  (evil-define-key 'normal consult-gh-topics-edit-mode-map (kbd "ZZ") #'consult-gh-ctrl-c-ctrl-c)
+  (add-hook 'consult-gh-topics-edit-mode-hook #'evil-normalize-keymaps))
 
 (use-package ghostel
   :ensure t

@@ -15,7 +15,7 @@
 const KEY = Symbol.for("foxel");
 const S = window[KEY] || (() => {
   const state = { ids: new WeakMap(), els: new Map(), next: 1, changed: performance.now(), changes: 0,
-                  doc: Math.random().toString(36).slice(2) };
+                  doc: window[Symbol.for("foxel-live")]?.doc || Math.random().toString(36).slice(2) };
   Object.defineProperty(window, KEY, { value: state });
   const observer = new MutationObserver(() => { state.changed = performance.now(); state.changes++; });
   const watched = new WeakSet();        // a shadow root has to be watched on its own

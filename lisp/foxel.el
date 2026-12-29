@@ -18,11 +18,15 @@
 ;; Ads, consent banners, share buttons and other decoration are dropped.
 ;; Every buffer is one engine tab: killing the buffer closes the tab.
 ;;
+;; `foxel-live-mode' instead shows the page as it is, live and laid out for a
+;; grid of characters, for applications such as chats; see foxel-live.el.
 ;; `foxel-screenshot' shows the page as it would look elsewhere; clicking in
 ;; the picture clicks in the page.
 ;;
 ;; Start with M-x foxel.  To use it for links everywhere in Emacs:
 ;;     (setq browse-url-browser-function #'foxel-browse-url)
+;;
+;; `foxel-open' hands a link, video or picture to the desktop's own program.
 ;;
 ;; `foxel-bookmark' adds the page to foxel-bookmarks.el in the profile
 ;; directory, which is plain text; `foxel-edit-bookmarks' opens it.
@@ -44,6 +48,11 @@
 (declare-function evil-set-initial-state "evil-core")
 (declare-function bookmark-prop-get "bookmark")
 (declare-function bookmark-make-record-default "bookmark")
+
+(autoload 'foxel-live-mode "foxel-live" "Show the page as it is, live." t)
+(declare-function foxel-live--await "foxel-live")
+(declare-function foxel-live-refresh "foxel-live")
+(declare-function foxel-live--open "foxel-live")
 
 (defgroup foxel nil
   "Web browser on headless Firefox."
@@ -226,7 +235,9 @@ exec %s \"$@\"\n"
         (list :binary (foxel--launcher)
               :args (vector "-headless" "-profile" (foxel--firefox-profile))
               ;; Else clicks do not reach frames of other sites.
-              :prefs '(:remote.events.async.mouse.enabled t))))
+              ;; Animations would only be seen as delay.
+              :prefs '(:remote.events.async.mouse.enabled t
+                       :general.smoothScroll :false :ui.prefersReducedMotion 1))))
 
 (defun foxel--start ()
   "Start the engine unless it runs already."
@@ -394,6 +405,7 @@ CALLBACK receives a value and an error plist, in the buffer current now."
 (defvar-local foxel--watch 0 "Serial number of the current watch.")
 (defvar-local foxel--open nil "Kinds of the sections that are unfolded.")
 (defvar-local foxel--article nil "Non-nil in article view.")
+(defvar-local foxel--live nil "Non-nil while `foxel-live-mode' draws this buffer.")
 (defvar-local foxel--show-images t)
 (defvar-local foxel--drawn-columns nil "The width this buffer was last drawn for.")
 (defvar-local foxel--positions nil "Alist of URL to point, for going back.")
@@ -486,6 +498,9 @@ CALLBACK receives a value and an error plist, in the buffer current now."
             (propertize (funcall escape (foxel--host foxel--url)) 'face 'bold)
             "  " (propertize (funcall escape (plist-get foxel--page :title)) 'face 'foxel-meta)
             (when foxel--article (propertize "  article" 'face 'foxel-meta))
+            (cond ((bound-and-true-p foxel-typing-mode)
+                   (propertize "  typing, Escape stops" 'face 'success))
+                  (foxel--live (propertize "  live" 'face 'foxel-meta)))
             (when foxel--message
               (concat "  " (propertize (funcall escape foxel--message) 'face 'warning)))
             (when foxel--loading
@@ -748,11 +763,17 @@ Links that belong to another program, such as tel:, go to the desktop."
   (if (and foxel--tab (foxel--live-p))
       (funcall callback)
     (foxel--busy (if (foxel--live-p) "Opening" "Starting the engine"))
-    (foxel--request nil "POST" "/window/new" (foxel--json '(:type "tab"))
+    ;; A window each, so that each can have a size of its own.
+    (foxel--request nil "POST" "/window/new" (foxel--json '(:type "window"))
                     (lambda (value err)
                       (if err (foxel--idle (plist-get err :message))
                         (setq foxel--tab (plist-get value :handle))
+                        (unless foxel--live (foxel--enlarge))
                         (funcall callback))))))
+
+(defun foxel--enlarge ()
+  "Give this buffer's browser window the size that documents are read at."
+  (foxel--request foxel--tab "POST" "/window/rect" (foxel--json '(:width 1280 :height 1600)) #'ignore))
 
 (defun foxel--remember-position ()
   (when foxel--url
@@ -795,6 +816,11 @@ EXPECT is what the preceding action should cause: `document', a new
 document replacing the one identified by OLD; `page', a new document or a
 changed URL; `travel', the same but soon, as there may be no history; or
 `change', possibly nothing at all."
+  (if foxel--live (foxel-live--await expect old)
+    (foxel--watch-document expect old)))
+
+(defun foxel--watch-document (expect old)
+  "Do `foxel--watch' for EXPECT and OLD in the document view."
   (let* ((serial (cl-incf foxel--watch)) (buffer (current-buffer))
          (start (float-time)) (url foxel--url) (drawn nil) (errors 0) (arrived nil))
     (setq foxel--message nil)
@@ -877,6 +903,11 @@ changed URL; `travel', the same but soon, as there may be no history; or
 
 (defun foxel--extract (callback)
   "Fetch the page model, draw it if it changed, and call CALLBACK with it."
+  (if foxel--live (foxel-live-refresh)
+    (foxel--extract-document callback)))
+
+(defun foxel--extract-document (callback)
+  "Do `foxel--extract' with CALLBACK in the document view."
   (foxel--run
    "extract" (list :article (if foxel--article t :false))
    (lambda (value err)
@@ -1170,7 +1201,9 @@ SCALE is how much larger than the default its font is."
                (format "▶ %s: %s" (capitalize (plist-get block :kind))
                        (let ((label (foxel--sanitize (or (plist-get block :label) ""))))
                          (if (string-empty-p label) (foxel--host (plist-get block :url)) label)))
-               (list :type 'external :href (plist-get block :url)) 'foxel-link)))))
+               (list :type 'external :href (plist-get block :url)
+                     ;; What has no address of its own is given as the page.
+                     :kind (unless (equal (plist-get block :url) foxel--url) (plist-get block :kind))) 'foxel-link)))))
 
 (defun foxel--list (block)
   (let* ((items (plist-get block :items))
@@ -1292,6 +1325,10 @@ SCALE is how much larger than the default its font is."
 
 (defun foxel--render (&optional fresh)
   "Draw the page model.  Keep point in place unless FRESH."
+  (unless foxel--live (foxel--render-document fresh)))
+
+(defun foxel--render-document (fresh)
+  "Do `foxel--render', which see for FRESH, in the document view."
   (let* ((inhibit-read-only t)
          (window (get-buffer-window nil t))
          (page foxel--page)
@@ -1423,10 +1460,13 @@ SCALE is how much larger than the default its font is."
       (when foxel--show-images
         (foxel--show-image src data (point-min) (point-max))))))
 
+(defun foxel--referer ()
+  (concat (replace-regexp-in-string "\\`\\(https?://[^/]+\\).*" "\\1" (or foxel--url "")) "/"))
+
 (defun foxel--fetch-image (src)
   "Get SRC in the background and show it in this buffer."
   (let ((buffer (current-buffer))
-        (referer (concat (replace-regexp-in-string "\\`\\(https?://[^/]+\\).*" "\\1" (or foxel--url "")) "/")))
+        (referer (foxel--referer)))
     (cond
      ((string-match "\\`data:image/[^,]*;base64," src)
       (let ((data (ignore-errors (base64-decode-string (url-unhex-string (substring src (match-end 0)))))))
@@ -1617,6 +1657,7 @@ If the element is gone from the page, go to HREF or draw again."
 (defun foxel-submit ()
   "Submit the form around the nearest field at or before point."
   (interactive)
+  (foxel--needs-document)
   (let ((position (point)) item)
     (cl-flet ((field-at (p) (let ((i (get-text-property p 'foxel-item)))
                               (and (eq (plist-get i :type) 'field) i))))
@@ -1643,6 +1684,10 @@ If the element is gone from the page, go to HREF or draw again."
                                                      :value (read-string (format "Search %s: " (foxel--host foxel--url))))
                                          'page)))))))))
 
+(defun foxel--needs-document ()
+  "Signal an error in the live view, which has no document to work on."
+  (when foxel--live (user-error "Not in the live view; M leaves it")))
+
 (defun foxel--toggle-section (kind)
   (setq foxel--open (if (member kind foxel--open) (remove kind foxel--open)
                       (cons kind foxel--open)))
@@ -1651,12 +1696,14 @@ If the element is gone from the page, go to HREF or draw again."
 (defun foxel-toggle-sections ()
   "Unfold every page region, or fold them all."
   (interactive)
+  (foxel--needs-document)
   (setq foxel--open (unless foxel--open (mapcar #'car foxel--section-names)))
   (foxel--render))
 
 (defun foxel-toggle-navigation ()
   "Fold or unfold the site navigation and go to it."
   (interactive)
+  (foxel--needs-document)
   (unless (seq-some (lambda (s) (equal (plist-get s :kind) "nav")) (plist-get foxel--page :sections))
     (user-error "This page has no navigation"))
   (foxel--toggle-section "nav")
@@ -1798,12 +1845,14 @@ With a prefix argument open it in a NEW buffer."
 (defun foxel-toggle-article ()
   "Switch between the whole page and just its article."
   (interactive)
+  (when foxel--live (foxel-live-mode -1))
   (setq foxel--article (not foxel--article) foxel--raw nil)
   (if (and foxel--tab (foxel--live-p)) (foxel--extract nil) (foxel--render)))
 
 (defun foxel-toggle-images ()
   "Show or hide images in this buffer."
   (interactive)
+  (foxel--needs-document)
   (setq foxel--show-images (not foxel--show-images))
   (foxel--render))
 
@@ -1947,6 +1996,28 @@ With a prefix argument always take the PAGE."
     (kill-new url)
     (message "Copied %s" url)))
 
+(defun foxel--with-cookies (url callback)
+  "Call CALLBACK with curl configuration for the cookies to send to URL.
+That is nil unless URL is on the host of this page."
+  (if (not (and foxel--tab (foxel--live-p)
+                (string-prefix-p "https:" url)
+                (equal (url-host (url-generic-parse-url url))
+                       (url-host (url-generic-parse-url (or foxel--url ""))))))
+      (funcall callback nil)
+    (foxel--request
+     foxel--tab "GET" "/cookie" nil
+     (lambda (cookies _)
+       (funcall callback
+                ;; For standard input, where other users cannot see it.
+                (and cookies
+                     (format "header = \"Cookie: %s\"\n"
+                             (replace-regexp-in-string
+                              "[\\\"]" "\\\\\\&"
+                              (mapconcat (lambda (c) (replace-regexp-in-string
+                                                      "[\r\n]" ""
+                                                      (format "%s=%s" (plist-get c :name) (plist-get c :value))))
+                                         cookies "; ")))))))))
+
 (defun foxel-download (url)
   "Save URL, by default the link at point, with the cookies of this page."
   (interactive (list (foxel--url-at-point)))
@@ -1958,12 +2029,9 @@ With a prefix argument always take the PAGE."
          (file (read-file-name "Save as: " directory nil nil (if (string-empty-p name) "index.html" name)))
          (file (expand-file-name file))
          (fetch
-          (lambda (cookies)
+          (lambda (config)
             (foxel--curl
-             (list "-o" file "--url" url)
-             ;; On standard input, where other users cannot see it.
-             (and cookies (format "header = \"Cookie: %s\"\n"
-                                  (replace-regexp-in-string "[\\\"]" "\\\\\\&" cookies)))
+             (list "-o" file "--url" url) config
              (lambda (ok _)
                (if (not ok) (message "Download of %s failed" url)
                  (message "Saved %s" (abbreviate-file-name file))
@@ -1972,19 +2040,108 @@ With a prefix argument always take the PAGE."
       (user-error "Not overwritten"))
     (make-directory (file-name-directory file) t)
     (message "Downloading %s…" (file-name-nondirectory file))
-    (if (not (and foxel--tab (foxel--live-p)
-                  (string-prefix-p "https:" url)
-                  (equal (url-host (url-generic-parse-url url))
-                         (url-host (url-generic-parse-url (or foxel--url ""))))))
-        (funcall fetch nil)
-      (foxel--request foxel--tab "GET" "/cookie" nil
-                      (lambda (cookies _)
-                        (funcall fetch
-                                 (and cookies
-                                      (mapconcat (lambda (c) (replace-regexp-in-string
-                                                              "[\r\n]" ""
-                                                              (format "%s=%s" (plist-get c :name) (plist-get c :value))))
-                                                 cookies "; "))))))))
+    (foxel--with-cookies url fetch)))
+
+;;;; Opening in other programs
+
+(defconst foxel--media-regexps
+  '((image . "\\.\\(jpe?g\\|png\\|gif\\|webp\\|avif\\|svg\\|bmp\\|tiff?\\|jxl\\|heic\\)\\'")
+    (video . "\\.\\(mp4\\|m4v\\|webm\\|mkv\\|mov\\|avi\\|ogv\\|mpe?g\\|m3u8\\)\\'")
+    (audio . "\\.\\(mp3\\|m4a\\|ogg\\|oga\\|opus\\|flac\\|wav\\|aac\\)\\'")))
+
+(defun foxel--media-kind (url)
+  "What URL is by its name: `image', `video', `audio' or nil."
+  (let ((case-fold-search t) (name (file-name-nondirectory (car (split-string url "[?#]")))))
+    ;; "File:Cat.jpg" is how wikis call the page about a file.
+    (unless (string-match-p ":\\|%3A" name)
+      (car (seq-find (lambda (kind) (string-match-p (cdr kind) name)) foxel--media-regexps)))))
+
+(defconst foxel--youtube-regexp
+  (concat "\\`https?://\\(?:\\(?:www\\.\\|m\\.\\|music\\.\\)?youtube\\(?:-nocookie\\)?\\.com/"
+          "\\(?:watch\\?\\(?:.*&\\)?v=\\|\\(?:shorts\\|live\\|embed\\|v\\)/\\)\\|youtu\\.be/\\)[[:alnum:]_-]")
+  "Addresses of YouTube videos, which mpv plays by itself through yt-dlp.")
+
+(defun foxel--spawn (program &rest args)
+  "Start PROGRAM with ARGS on its own, so that it outlives Emacs."
+  (unless (executable-find program) (user-error "%s is not installed" program))
+  (let ((default-directory temporary-file-directory))
+    (apply #'call-process program nil 0 nil args)))
+
+(defun foxel--open-player (url kind)
+  "Stream URL in the desktop's program for KIND, `video' or `audio'.
+xdg-open would only see a web address and start the browser."
+  (let ((app (and (executable-find "gtk-launch")
+                  (with-temp-buffer
+                    (ignore-errors
+                      (call-process "xdg-mime" nil '(t nil) nil "query" "default"
+                                    (if (eq kind 'video) "video/mp4" "audio/mpeg")))
+                    (string-trim (buffer-string))))))
+    (if (member app '(nil "")) (foxel--spawn "xdg-open" url)
+      (foxel--spawn "gtk-launch" app url))
+    (message "Opening the %s…" kind)))
+
+(defun foxel--open-image (url)
+  "Open the picture at URL in the desktop's program for it."
+  (let ((show (lambda (data)
+                (let ((type (and data (image-type-from-data data))))
+                  (if (not type)        ; a page after all, or refused to curl
+                      (if (string-prefix-p "data:" url) (message "Cannot read this picture")
+                        (foxel--spawn "xdg-open" url))
+                    (let ((file (make-temp-file "foxel-" nil (format ".%s" type)))
+                          (coding-system-for-write 'binary))
+                      (write-region data nil file nil 'silent)
+                      (foxel--spawn "xdg-open" file))))))
+        (cached (gethash url foxel--image-cache)))
+    (message "Opening the picture…")
+    (cond
+     ((stringp cached) (funcall show cached))
+     ((string-match "\\`data:image/[^,]*;base64," url)
+      (funcall show (ignore-errors (base64-decode-string (url-unhex-string (substring url (match-end 0)))))))
+     ((string-prefix-p "data:" url) (user-error "Cannot read this picture"))
+     (t (let ((referer (foxel--referer)))
+          (foxel--with-cookies
+           url (lambda (config)
+                 (foxel--curl (list "--max-time" "60" "--max-filesize" "100000000"
+                                    "-H" "Accept: image/*" "-e" referer "--url" url)
+                              config (lambda (ok data) (funcall show (and ok data)))))))))))
+
+(defun foxel--open (url &optional kind)
+  "Open URL, a KIND of thing if that is known, outside Emacs."
+  ;; The page chose the address; do not let it start just any program.
+  (unless (string-match-p (if (eq kind 'image) "\\`\\(https?\\|data\\):" "\\`\\(https?\\|mailto\\):") url)
+    (user-error "Not opening %s" (truncate-string-to-width (foxel--sanitize url) 60 nil nil "…")))
+  (pcase (or kind (and (string-match-p foxel--youtube-regexp url) (executable-find "mpv") 'youtube)
+             (foxel--media-kind url))
+    ('youtube (foxel--spawn "mpv" "--player-operation-mode=pseudo-gui" "--" url)
+              (message "Opening the video in mpv…"))
+    ('image (foxel--open-image url))
+    ((and kind (or 'video 'audio)) (foxel--open-player url kind))
+    (_ (foxel--spawn "xdg-open" url)
+       (message "Opening %s" (foxel--sanitize url)))))
+
+(defun foxel--open-best (link media kind picture page)
+  "Open the first there is of a video or sound, a LINK, a picture and PAGE.
+MEDIA is the address of something of KIND; PICTURE prefers it to LINK."
+  (cond ((and media (or picture (null link) (memq kind '(video audio)))) (foxel--open media kind))
+        ((or link page) (foxel--open (or link page)))
+        (t (user-error "Nothing to open here"))))
+
+(defun foxel-open (&optional picture)
+  "Open what is at point with the desktop's own program for it.
+Videos and sound go to the media player, YouTube videos to mpv, pictures
+to the image viewer, and links, or the page if there is nothing at point,
+to the browser.
+A picture that is a link opens the link; with a prefix argument, or
+non-nil PICTURE, the picture."
+  (interactive "P")
+  (if foxel--live (foxel-live--open picture)
+    (let* ((item (foxel--item)) (href (plist-get item :href))
+           (image (or (get-text-property (point) 'foxel-image)
+                      (and (eolp) (not (bolp)) (get-text-property (1- (point)) 'foxel-image))))
+           (kind (car (memq (intern (format "%s" (plist-get item :kind))) '(video audio)))))
+      (foxel--open-best (and href (string-match-p "\\`\\(https?\\|mailto\\):" href)
+                             (not kind) (not (eq (plist-get item :type) 'image)) href)
+                        (if kind href image) (or kind 'image) picture foxel--url))))
 
 ;;;; Buffers as tabs
 
@@ -2053,11 +2210,13 @@ With a prefix argument always take the PAGE."
     ("t" "gn" foxel-toggle-navigation)
     ("T" "za" foxel-toggle-sections)
     ("R" "R" foxel-toggle-article)
+    ("M" "M" foxel-live-mode)
     ("I" "I" foxel-toggle-images)
     ("S" "S" foxel-screenshot)
     ("w" "yu" foxel-copy-url)
     ("d" "d" foxel-download)
     ("&" "&" foxel-external)
+    ("o" "gx" foxel-open)
     ("a" "a" foxel-bookmark)
     ("A" "A" foxel-edit-bookmarks)
     ("b" "gb" foxel-switch)
